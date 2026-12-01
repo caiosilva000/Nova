@@ -778,7 +778,10 @@ fn layout(size: usize, attributes: u64) -> Option<Layout> {
 /// `VICTORY_WATCH_LARGE_XMEM=0`: keep large blocks on the host heap.
 fn watch_large() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_WATCH_LARGE_XMEM").is_none_or(|v| v != "0"))
+    // (Nova: the host heap, as before 5fabb46e; see [`virtual_block`].)
+    *ON.get_or_init(|| {
+        !super::d3d12x::nova_renderer() && std::env::var_os("VICTORY_WATCH_LARGE_XMEM").is_none_or(|v| v != "0")
+    })
 }
 
 /// Reserves a large block so the kernel can report which pages were written.
@@ -891,6 +894,13 @@ fn virtual_blocks() -> MutexGuard<'static, std::collections::HashSet<usize>> {
 /// [`XMemVirtualAlloc`]: graphics and physical memory types, and 32-bit
 /// addresses; heap memory comes from the host heap.
 fn virtual_block(attributes: u64) -> bool {
+    // Nova (VICTORY_RENDERER=nova): only 32-bit blocks, as in VIctory-NVIDIA before 5fabb46e. Graphics memory types
+    // from `XMemVirtualAlloc` would be Nova's card memory (its routing above), where Nova's own committed resources
+    // and the title's readback buffers do not belong: run-20261201-233353 dropped every texture-to-buffer readback
+    // ("destination neither on the card nor the buffer's own memory") and drew no glyphs or icons.
+    if super::d3d12x::nova_renderer() {
+        return attributes & ALLOC_32BIT != 0;
+    }
     attributes >> MEMORY_TYPE_SHIFT & 0xf != 0 || attributes & ALLOC_32BIT != 0
 }
 
