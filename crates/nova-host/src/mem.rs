@@ -26,10 +26,10 @@ const RESERVED_SLICE: u64 = 2 << 30;
 const RESERVED_SLICE_TILES: u32 = (RESERVED_SLICE / TILE) as u32;
 
 enum Blk {
-    /// A heap with a buffer over it; `ptr`: where the CPU maps it.
-    Heap { _heap: ID3D12Heap, buf: ID3D12Resource, ptr: Option<*mut u8> },
-    /// Reserved buffer slices (each <= 2 GiB), and the CPU reservation holding the title's addresses.
-    Reserved { slices: Vec<ID3D12Resource>, va: *mut c_void },
+    /// A heap with a buffer over it; `gpu_va`: cached GPU virtual address; `ptr`: where the CPU maps it.
+    Heap { _heap: ID3D12Heap, buf: ID3D12Resource, gpu_va: u64, ptr: Option<*mut u8> },
+    /// Reserved buffer slices `(res, gpu_va, width)` (each <= 2 GiB), and the CPU reservation holding the title's addresses.
+    Reserved { slices: Vec<(ID3D12Resource, u64, u64)>, va: *mut c_void },
     /// PC memory.
     Ram { va: *mut c_void },
     /// Address space for pages of pools (a placeholder, split into 64 KB pieces as pages are shown).
@@ -212,30 +212,39 @@ impl CardHost {
             } else {
                 None
             };
+            let gpu_va = buf.GetGPUVirtualAddress();
             let id = self.id();
             let at = ptr.map_or(0, |p| p as u64);
             warn_high("a heap the CPU maps", at);
-            self.blocks.insert(id, Blk::Heap { _heap: heap, buf, ptr });
+            self.blocks.insert(id, Blk::Heap { _heap: heap, buf, gpu_va, ptr });
             Ok(HostBlock { id, at, bytes })
         })
+    }
+
+    /// Zero-COM-call GPU virtual address lookup for `mem::gpu_address()` (no `ID3D12Resource` clone, no `GetDesc`).
+    fn gpu_va_at(&self, id: BlockId, offset: u64) -> Option<(u64, u64)> {
+        match self.blocks.get(&id)? {
+            Blk::Heap { gpu_va, .. } => Some((gpu_va + offset, u64::MAX)),
+            Blk::Reserved { slices, .. } => {
+                let idx = (offset / RESERVED_SLICE) as usize;
+                let local = offset % RESERVED_SLICE;
+                let &(_, gpu_va, width) = slices.get(idx)?;
+                Some((gpu_va + local, width.saturating_sub(local)))
+            }
+            Blk::Ram { .. } | Blk::Placeholder { .. } | Blk::Pool { .. } => None,
+        }
     }
 
     /// The host resource of a block at `offset`, its GPU base address, local offset in that resource, and bytes left
     /// in the slice from `local_offset`.
     fn resource_at(&self, id: BlockId, offset: u64) -> Option<(ID3D12Resource, u64, u64, u64)> {
         match self.blocks.get(&id)? {
-            Blk::Heap { buf, .. } => {
-                // SAFETY: a live buffer.
-                let gpu = unsafe { buf.GetGPUVirtualAddress() };
-                Some((buf.clone(), gpu, offset, u64::MAX))
-            }
+            Blk::Heap { buf, gpu_va, .. } => Some((buf.clone(), *gpu_va, offset, u64::MAX)),
             Blk::Reserved { slices, .. } => {
                 let idx = (offset / RESERVED_SLICE) as usize;
                 let local = offset % RESERVED_SLICE;
-                let r = slices.get(idx)?.clone();
-                // SAFETY: a live reserved buffer slice.
-                let (gpu, width) = unsafe { (r.GetGPUVirtualAddress(), r.GetDesc().Width) };
-                Some((r, gpu, local, width.saturating_sub(local)))
+                let (r, gpu_va, width) = slices.get(idx)?;
+                Some((r.clone(), *gpu_va, local, width.saturating_sub(local)))
             }
             Blk::Ram { .. } | Blk::Placeholder { .. } | Blk::Pool { .. } => None,
         }
@@ -263,7 +272,7 @@ impl CardHost {
                         target: "nova",
                         mb = bytes >> 20,
                         error = ?first_err,
-                        "nova memory: GPU_UPLOAD heap unavailable (ReBAR/SAM off?); falling back to CUSTOM/WRITE_BACK/L0"
+                        "nova memory: GPU_UPLOAD heap failed; falling back to CUSTOM/WRITE_BACK/L0"
                     );
                 }
                 self.heap_with(bytes, Self::l0_write_back(), cpu)
@@ -305,7 +314,9 @@ impl Host for CardHost {
                 g.device
                     .CreateReservedResource(&buffer_desc(len), D3D12_RESOURCE_STATE_COMMON, None, &mut res)
                     .map_err(err)?;
-                slices.push(res.ok_or_else(|| HostError("no reserved buffer".into()))?);
+                let r = res.ok_or_else(|| HostError("no reserved buffer".into()))?;
+                let gpu_va = r.GetGPUVirtualAddress();
+                slices.push((r, gpu_va, len));
                 rem -= len;
             }
             let va = low_alloc(at, bytes, ws::MEM_RESERVE, ws::PAGE_NOACCESS);
@@ -476,7 +487,7 @@ impl Host for CardHost {
         let Some(Blk::Reserved { slices, .. }) = self.blocks.get(&reserved) else {
             return;
         };
-        let slices: Vec<ID3D12Resource> = slices.clone();
+        let slices: Vec<ID3D12Resource> = slices.iter().map(|(r, ..)| r.clone()).collect();
         // Split runs across 2 GiB slice boundaries, then group by (slice_idx, source heap).
         let mut by_slice_heap: Vec<(usize, BlockId, Vec<TileRun>)> = Vec::new();
         let mut nulls: Vec<(usize, TileRun)> = Vec::new();
@@ -730,7 +741,7 @@ fn sample_page_hash(at: u64, dense: bool) -> u64 {
     }
 }
 
-static MIRROR_HASHES: Mutex<Option<HashMap<u64, u64>>> = Mutex::new(None);
+static MIRROR_HASHES: Mutex<Option<crate::states::FastMap<u64, u64>>> = Mutex::new(None);
 static MIRROR_SCAN: Mutex<()> = Mutex::new(());
 static MIRROR_DENSE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
 static MIRROR_DIRTY: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -744,7 +755,7 @@ pub fn mapping_epoch() -> u64 {
 
 fn record_mirror_hash_value(at: u64, h: u64) {
     let mut m = MIRROR_HASHES.lock().unwrap_or_else(|e| e.into_inner());
-    m.get_or_insert_with(HashMap::new).insert(at, h);
+    m.get_or_insert_with(crate::states::FastMap::default).insert(at, h);
 }
 
 /// Outcome of synchronizing the CPU-RAM mirrored pages of a placed texture before detile/submission.
@@ -836,7 +847,7 @@ pub fn sync_mirror_pages(
     if !updated_samples.is_empty() {
         MIRROR_CPU.fetch_add(copied_count, std::sync::atomic::Ordering::Relaxed);
         let mut m = MIRROR_HASHES.lock().unwrap_or_else(|e| e.into_inner());
-        let map = m.get_or_insert_with(HashMap::new);
+        let map = m.get_or_insert_with(crate::states::FastMap::default);
         for (at, sample) in updated_samples {
             map.insert(at, sample);
         }
@@ -923,7 +934,7 @@ pub fn refresh_cpu_mirrors() -> u64 {
         let mut h = MIRROR_HASHES.lock().unwrap_or_else(|e| e.into_inner());
         if prev_dense != dense {
             h.take();
-            HashMap::new()
+            crate::states::FastMap::default()
         } else {
             h.take().unwrap_or_default()
         }
@@ -1119,8 +1130,8 @@ pub fn region_of(at: u64) -> Option<(u64, u64, u32)> {
 pub fn gpu_address(at: u64) -> Option<(u64, u64)> {
     with_read(|x| {
         let v = x.gpu_address(at).ok()?;
-        let (_, base, local, slice_room) = x.host.resource_at(v.at.resource, v.at.offset)?;
-        Some((base + local, v.room.min(slice_room)))
+        let (gpu_va, slice_room) = x.host.gpu_va_at(v.at.resource, v.at.offset)?;
+        Some((gpu_va, v.room.min(slice_room)))
     })
 }
 

@@ -235,11 +235,12 @@ fn status() {
         let (mut frames_then, mut exec_then) = (0u64, 0u64);
         let mut t_then = [0u64; 4];
         let mut r_then = [0u64; 6];
+        let mut ep_then = [0u64; 3];
         loop {
             std::thread::sleep(std::time::Duration::from_secs(5));
             let frames_now = frame::frames();
             #[cfg(windows)]
-            let (exec_now, gpu_runs, empty_runs, t_now, r_now) = (
+            let (exec_now, gpu_runs, empty_runs, t_now, r_now, ep_now) = (
                 present::EXEC[0].load(Relaxed),
                 present::EXEC[1].load(Relaxed),
                 present::EXEC[2].load(Relaxed),
@@ -257,13 +258,21 @@ fn status() {
                     draw::REC_TIME[4].load(Relaxed),
                     draw::REC_TIME[5].load(Relaxed),
                 ],
+                [
+                    present::EXEC_PROF[0].load(Relaxed),
+                    present::EXEC_PROF[1].load(Relaxed),
+                    present::EXEC_PROF[2].load(Relaxed),
+                ],
             );
             #[cfg(not(windows))]
-            let (exec_now, gpu_runs, empty_runs, t_now, r_now) = (0u64, 0u64, 0u64, [0u64; 4], [0u64; 6]);
+            let (exec_now, gpu_runs, empty_runs, t_now, r_now, ep_now) = (0u64, 0u64, 0u64, [0u64; 4], [0u64; 6], [0u64; 3]);
             let df = (frames_now - frames_then).max(1) as f64;
             let fps = (frames_now - frames_then) as f64 / 5.0;
             // Milliseconds of the title's submission thread spent in our ExecuteCommandLists, per frame.
             let exec_ms_per_frame = (exec_now - exec_then) as f64 / 1e6 / df;
+            let exec_detile_ms = (ep_now[0] - ep_then[0]) as f64 / 1e6 / df;
+            let exec_submit_ms = (ep_now[1] - ep_then[1]) as f64 / 1e6 / df;
+            let exec_mirror_ms = (ep_now[2] - ep_then[2]) as f64 / 1e6 / df;
             let gpu_wait_ms = (t_now[0] - t_then[0]) as f64 / 1e6 / df;
             let mirror_ms = (t_now[1] - t_then[1]) as f64 / 1e6 / df;
             let tex_watch_ms = (t_now[2] - t_then[2]) as f64 / 1e6 / df;
@@ -274,11 +283,14 @@ fn status() {
             let views_ms = (r_now[3] - r_then[3]) as f64 / 1e6 / df;
             let clamp_ms = (r_now[4] - r_then[4]) as f64 / 1e6 / df;
             let targets_ms = (r_now[5] - r_then[5]) as f64 / 1e6 / df;
-            (frames_then, exec_then, t_then, r_then) = (frames_now, exec_now, t_now, r_now);
+            (frames_then, exec_then, t_then, r_then, ep_then) = (frames_now, exec_now, t_now, r_now, ep_now);
             tracing::warn!(
                 target: "nova",
                 fps = format_args!("{fps:.1}"),
                 exec_ms_per_frame = format_args!("{exec_ms_per_frame:.2}"),
+                exec_detile_ms = format_args!("{exec_detile_ms:.2}"),
+                exec_submit_ms = format_args!("{exec_submit_ms:.2}"),
+                exec_mirror_ms = format_args!("{exec_mirror_ms:.2}"),
                 gpu_wait_ms = format_args!("{gpu_wait_ms:.2}"),
                 mirror_ms = format_args!("{mirror_ms:.2}"),
                 tex_watch_ms = format_args!("{tex_watch_ms:.2}"),

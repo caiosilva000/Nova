@@ -50,6 +50,7 @@ impl Hasher for FastHasher {
 }
 
 pub(crate) type FastMap<K, V> = HashMap<K, V, BuildHasherDefault<FastHasher>>;
+pub(crate) type FastSet<K> = std::collections::HashSet<K, BuildHasherDefault<FastHasher>>;
 
 /// One list's textures: the state each must be in when the list starts, the one it leaves them in,
 /// plus a small scratch buffer for batching `ResourceBarrier` calls per draw/dispatch.

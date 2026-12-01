@@ -902,6 +902,9 @@ impl HostList for NovaList {
 
 /// Time spent in [`execute`] (ns), executions that ran on the GPU, and those with nothing for it.
 pub static EXEC: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
+/// Sub-timings inside `execute()` (nanoseconds, only populated when `NOVA_PROFILE=1`):
+/// `[0]` = `placed::record_for_submit`, `[1]` = `run_tracked_after`, `[2]` = mirror refresh inside `execute()`.
+pub static EXEC_PROF: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
 /// Per-frame timing breakdown (ns): [0] GPU wait + Present, [1] CPU mirror scan, [2] CPU texture watch, [3] command recording.
 pub static TIMING: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
 
@@ -943,6 +946,8 @@ pub fn execute(lists: &mut [(&mut Box<dyn HostList>, usize)]) {
             }
         }
     }
+    let prof = crate::draw::profiling();
+    let t_em = prof.then(std::time::Instant::now);
     // Refresh GPU mirror tiles for any PC-RAM pages written by DirectStorage (O(dirty), ~0 ns when empty).
     crate::mem::refresh_dirty_mirrors();
     // When mirrored page count is small (menu / Bink video playback, ~4k pages), sweep CPU mirrors once per frame
@@ -981,19 +986,30 @@ pub fn execute(lists: &mut [(&mut Box<dyn HostList>, usize)]) {
             }
         }
     }
+    if let Some(t) = t_em {
+        EXEC_PROF[2].fetch_add(t.elapsed().as_nanos() as u64, Relaxed);
+    }
     // Serialize placed-texture source synchronization, detile recording, GPU queue submission, and fence commit so a
     // concurrent execute() cannot steal urgent detiles or overwrite mirror tiles before this submission's fence lands.
     static SUBMIT_ORDER: Mutex<()> = Mutex::new(());
     let result = {
         let _submit = SUBMIT_ORDER.lock().unwrap_or_else(|e| e.into_inner());
+        let t_det = prof.then(std::time::Instant::now);
         let detiles = crate::placed::record_for_submit(&used_placed);
+        if let Some(t) = t_det {
+            EXEC_PROF[0].fetch_add(t.elapsed().as_nanos() as u64, Relaxed);
+        }
         if run.is_empty() && detiles.is_none() {
             EXEC[2].fetch_add(1, Relaxed);
             EXEC[0].fetch_add(started.elapsed().as_nanos() as u64, Relaxed);
             return;
         }
         EXEC[1].fetch_add(1, Relaxed);
+        let t_sub = prof.then(std::time::Instant::now);
         let result = g.run_tracked_after(detiles.as_ref().map(|d| &d.list), &run);
+        if let Some(t) = t_sub {
+            EXEC_PROF[1].fetch_add(t.elapsed().as_nanos() as u64, Relaxed);
+        }
         if let Some(d) = detiles {
             crate::placed::submitted(d, result.as_ref().ok().copied());
         }

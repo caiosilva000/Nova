@@ -184,7 +184,7 @@ fn pass() -> Option<&'static Pass> {
                 .ok()?;
             let desc = D3D12_RESOURCE_DESC {
                 Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
-                Width: RING,
+                Width: RING + MOST,
                 Height: 1,
                 DepthOrArraySize: 1,
                 MipLevels: 1,
@@ -284,7 +284,7 @@ fn transition(list: &ID3D12GraphicsCommandList, r: &ID3D12Resource, before: D3D1
 
 /// Clamped records of an execution: where they are (the scratch buffer, offset) and how many.
 pub struct Clamped {
-    pub buffer: ID3D12Resource,
+    pub buffer: &'static ID3D12Resource,
     pub offset: u64,
     pub records: u32,
 }
@@ -326,13 +326,9 @@ pub fn clamp(
         None => None,
     };
     let bytes = (records * u64::from(stride)).next_multiple_of(256);
-    let at = loop {
-        let now = NEXT.load(Relaxed);
-        let start = if now + bytes > RING { 0 } else { now };
-        if NEXT.compare_exchange(now, start + bytes, Relaxed, Relaxed).is_ok() {
-            break start;
-        }
-    };
+    // `scratch` has `RING + MOST` bytes, so masking `fetch_add` to `RING - 1` guarantees `at + bytes <= RING + MOST`
+    // without a CAS retry loop across recording threads.
+    let at = NEXT.fetch_add(bytes, Relaxed) & (RING - 1);
     let first_on_list = budget_slot.is_none();
     let slot = *budget_slot.get_or_insert_with(|| (BUDGET_NEXT.fetch_add(1, Relaxed) % BUDGETS) as u32);
     let budget_va = p.budgets_va + u64::from(slot) * BUDGET_STRIDE;
@@ -365,18 +361,18 @@ pub fn clamp(
     // (The scratch buffer was promoted from COMMON to UNORDERED_ACCESS by the dispatch.)
     transition(list, &p.scratch, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT);
     COUNTS[0].fetch_add(1, Relaxed);
-    Some(Clamped { buffer: p.scratch.clone(), offset: at, records: records as u32 })
+    Some(Clamped { buffer: &p.scratch, offset: at, records: records as u32 })
 }
 
 /// Gives the scratch buffer back to COMMON when a clamped execution is not run (avoids leaving it in INDIRECT_ARGUMENT).
 pub fn release(list: &ID3D12GraphicsCommandList, c: &Clamped) {
-    transition(list, &c.buffer, D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT, D3D12_RESOURCE_STATE_COMMON);
+    transition(list, c.buffer, D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT, D3D12_RESOURCE_STATE_COMMON);
 }
 
 /// Runs the clamped records with `signature`, then gives the scratch buffer back to COMMON (the next clamp, in this
 /// list or another, promotes it again).
 pub fn execute(list: &ID3D12GraphicsCommandList, signature: &ID3D12CommandSignature, c: &Clamped) {
     // SAFETY: an open list with its state set; the scratch buffer is ours.
-    unsafe { list.ExecuteIndirect(signature, c.records, &c.buffer, c.offset, None::<&ID3D12Resource>, 0) };
+    unsafe { list.ExecuteIndirect(signature, c.records, c.buffer, c.offset, None::<&ID3D12Resource>, 0) };
     release(list, c);
 }

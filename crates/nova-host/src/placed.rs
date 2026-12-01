@@ -320,6 +320,9 @@ struct SourceTrack {
     cpu_content_hash: Option<u128>,
     /// Fence value of the last successfully submitted detile reading/writing this texture.
     last_detile_fence: u64,
+    /// `present::PRESENT_FRAME` in which `prepare_urgent_jobs` last checked this texture (avoids re-hashing
+    /// static UI/LUT pages 15+ times across multiple submissions within the same frame).
+    last_checked_frame: u64,
 }
 
 impl SourceTrack {
@@ -331,6 +334,7 @@ impl SourceTrack {
             page_hashes: Vec::new(),
             cpu_content_hash: None,
             last_detile_fence: 0,
+            last_checked_frame: u64::MAX,
         }
     }
 
@@ -729,7 +733,7 @@ pub fn trace_address(index: u32, address: u64) {
 /// Every 30 submissions: traced textures whose memory changed, logged.
 fn trace_check() {
     static CALLS: AtomicU64 = AtomicU64::new(0);
-    if CALLS.fetch_add(1, Relaxed) % 30 != 0 {
+    if CALLS.fetch_add(1, Relaxed) % 300 != 0 {
         return;
     }
     static SAID: AtomicU64 = AtomicU64::new(0);
@@ -751,7 +755,7 @@ fn trace_check() {
 fn fonts_check() {
     trace_check();
     static CALLS: AtomicU64 = AtomicU64::new(0);
-    if CALLS.fetch_add(1, Relaxed) % 30 != 0 {
+    if CALLS.fetch_add(1, Relaxed) % 300 != 0 {
         return;
     }
     let started = std::time::Instant::now();
@@ -1498,9 +1502,9 @@ const PERSISTENT: u64 = 192 << 20;
 /// submission is what can give two draws the same bytes).
 pub static CB_RING_WRAPS: AtomicU64 = AtomicU64::new(0);
 static TRANSIENT_NEXT: AtomicU64 = AtomicU64::new(PERSISTENT);
-static SLICES: RwLock<Option<HashMap<(u64, u64), u64>>> = RwLock::new(None);
+static SLICES: RwLock<Option<crate::states::FastMap<(u64, u64), u64>>> = RwLock::new(None);
 /// Ring offsets whose copy is already queued for the next submission (one copy each a submission).
-static QUEUED: RwLock<Option<std::collections::HashSet<u64>>> = RwLock::new(None);
+static QUEUED: RwLock<Option<crate::states::FastSet<u64>>> = RwLock::new(None);
 /// Times the views' part of the ring filled and started over (views made before then may read others' data).
 pub static CB_RESTARTS: AtomicU64 = AtomicU64::new(0);
 
@@ -1535,9 +1539,9 @@ static CPU_TRANSIENT: Mutex<(u64, u64, [u64; 4])> = Mutex::new((CPU_PERSISTENT, 
 pub static CPU_RING_BYTES: AtomicU64 = AtomicU64::new(0);
 pub static CPU_RING_WRAPS: AtomicU64 = AtomicU64::new(0);
 pub static CPU_RING_WAITS: AtomicU64 = AtomicU64::new(0);
-static CPU_SLICES: Mutex<Option<HashMap<(u64, u32), u64>>> = Mutex::new(None);
+static CPU_SLICES: Mutex<Option<crate::states::FastMap<(u64, u32), u64>>> = Mutex::new(None);
 /// Persistent `CPU_RING` offsets already refreshed in the current submission (dedupes per-draw `memcpy`).
-static CPU_QUEUED: RwLock<Option<std::collections::HashSet<u64>>> = RwLock::new(None);
+static CPU_QUEUED: RwLock<Option<crate::states::FastSet<u64>>> = RwLock::new(None);
 
 fn cpu_ring() -> Option<&'static (ID3D12Resource, u64, usize)> {
     static R: OnceLock<Option<(ID3D12Resource, u64, usize)>> = OnceLock::new();
@@ -1654,7 +1658,7 @@ pub fn cpu_buffer_copy_persistent(address: u64, size: u32, align: u64) -> Option
     let step = u64::from(size).next_multiple_of(align);
     let off = {
         let mut s = CPU_SLICES.lock().unwrap_or_else(|e| e.into_inner());
-        let map = s.get_or_insert_with(HashMap::new);
+        let map = s.get_or_insert_with(crate::states::FastMap::default);
         if let Some(&at) = map.get(&(address, size))
             && at % align == 0
         {
@@ -1753,7 +1757,7 @@ fn constant_slice(address: u64, size: u32, persistent: bool, align: u64) -> Opti
             at
         } else {
             let mut s = SLICES.write().unwrap_or_else(|e| e.into_inner());
-            let map = s.get_or_insert_with(HashMap::new);
+            let map = s.get_or_insert_with(crate::states::FastMap::default);
             if let Some(&at) = map.get(&(address, size))
                 && at % align == 0
             {
@@ -2091,6 +2095,7 @@ fn prepare_urgent_jobs(used_addrs: &[u64]) -> Vec<Job> {
         return Vec::new();
     }
     let cur_epoch = crate::mem::mapping_epoch();
+    let cur_frame = crate::present::PRESENT_FRAME.load(Relaxed);
     let mut urgent = Vec::new();
     for &addr in used_addrs {
         // Snapshot the placed entry under `TEXTURES`, updating its ordered mapping if `mapping_epoch` advanced.
@@ -2127,6 +2132,14 @@ fn prepare_urgent_jobs(used_addrs: &[u64]) -> Vec<Job> {
             if !p.track.cpu_backed && !mapping_changed {
                 continue;
             }
+            if cur_frame > 0
+                && !mapping_changed
+                && p.detiled_from != u32::MAX
+                && p.track.last_checked_frame == cur_frame
+            {
+                continue;
+            }
+            p.track.last_checked_frame = cur_frame;
             (
                 p.texture.as_raw() as usize,
                 p.layout.size,
