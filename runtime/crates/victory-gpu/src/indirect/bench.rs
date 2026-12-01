@@ -403,7 +403,7 @@ fn bench_indirect_draw_barriers() {
                     clamp,
                     &list,
                     (&scratch, state),
-                    if card { card_budget_gpu } else { budget_gpu },
+                    if card { (&card_budget, card_budget_gpu) } else { (&budget, budget_gpu) },
                     (&src, u64::from(first * STEP)),
                     None,
                     (0, STEP, records),
@@ -414,7 +414,7 @@ fn bench_indirect_draw_barriers() {
                 for k in 0..records {
                     list.ExecuteIndirect(&signature, 1, &scratch, u64::from(k * STEP), None, 0);
                     if barriers == Barriers::Old {
-                        list.ResourceBarrier(&[transition(
+                        crate::barstat::rb(&list, &[transition(
                             &scratch,
                             D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT,
                             D3D12_RESOURCE_STATE_COMMON,
@@ -424,7 +424,7 @@ fn bench_indirect_draw_barriers() {
                 }
             }
             if state != D3D12_RESOURCE_STATE_COMMON {
-                list.ResourceBarrier(&[transition(&scratch, state, D3D12_RESOURCE_STATE_COMMON)]);
+                crate::barstat::rb(&list, &[transition(&scratch, state, D3D12_RESOURCE_STATE_COMMON)]);
             }
             list.EndQuery(&stamps, D3D12_QUERY_TYPE_TIMESTAMP, 1);
             list.ResolveQueryData(&stamps, D3D12_QUERY_TYPE_TIMESTAMP, 0, 2, &back, 0);

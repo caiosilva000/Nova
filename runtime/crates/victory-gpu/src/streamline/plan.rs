@@ -73,17 +73,66 @@ impl Mode {
         }
     }
 
+    /// The mode the title has room for. Its memory is laid out for its own
+    /// scene size (Series S 1280x720, Series X 2560x1440: 2/3 of the output),
+    /// and a larger scene does not fit: its allocator fails on a render
+    /// target of that size during loading and stops the title at its
+    /// fatal-error break (0x80000003 at +0x2219650, #663, with or without
+    /// frame generation): 0x882000 bytes for Series S at 1080p, 0x1fe0000
+    /// (3840x2176 R11G11B10) for Series X at 2160p. DLAA's scene is the
+    /// output's full size, so it runs only where that is no larger than the
+    /// title's own (`full_size_fits`: Series X with the 1440p output), and
+    /// at Quality's scale (the title's own, 2/3) everywhere else.
+    pub fn for_scene(self, full_size_fits: bool) -> Self {
+        if !full_size_fits && self == Mode::Dlaa { Mode::Quality } else { self }
+    }
+
     /// The render size the title makes of `output` at this scale (it
     /// truncates, as the title's own sizing code does).
     pub fn render_size(self, output: [u32; 2]) -> [u32; 2] {
         output.map(|v| (v as f32 * self.scale()) as u32)
     }
+
+    /// The mode whose scene for `output` is `size` (within a pixel), if one is.
+    pub fn of_size(size: [u32; 2], output: [u32; 2]) -> Option<Self> {
+        [Mode::Dlaa, Mode::Quality, Mode::Balanced, Mode::Performance, Mode::UltraPerformance]
+            .into_iter()
+            .find(|m| m.render_size(output).iter().zip(size).all(|(a, b)| a.abs_diff(b) <= 1))
+    }
+
+    /// This mode, or the one the console's title takes in its place: on
+    /// Series S, DLAA is quality. The Series S title renders its scene at
+    /// 1280x720 for its 1920x1080 picture (quality's scale). With the scene
+    /// at DLAA's 1920x1080 it stops on a check during the boot screens
+    /// (0x80000003 at +0x2219650), its registers there the same each time
+    /// (a 0x882000-byte request, 64 KiB aligned), whether DLSS asked for
+    /// that scale or frame generation alone kept the scene at the picture's
+    /// size: issues #308, #331, #663, #707 and #710, with and without FSR 3
+    /// frame generation (#663's same start at quality went on).
+    pub fn on_console(self, series_s: bool) -> Self {
+        if series_s && self == Mode::Dlaa { Mode::Quality } else { self }
+    }
 }
 
-/// `VICTORY_DLSS_PRESET`: the DLSS model for every mode (`sl::DLSSPreset`).
+/// The one render size DLSS answered for every mode, if it answered the same for all.
+/// A driver-side DLSS override (the NVIDIA App's) does that: on an RTX 3060 with the
+/// override at ultra performance, 640x360 for a 1920x1080 output, as optimal, minimum
+/// and maximum alike, so no other scene size is taken.
+pub fn one_size_for_all(sizes: &[(u32, Option<[u32; 2]>)]) -> Option<[u32; 2]> {
+    let first = sizes.first()?.1?;
+    (sizes.len() > 1 && sizes.iter().all(|s| s.1 == Some(first))).then_some(first)
+}
+
+/// `VICTORY_DLSS_PRESET=auto`: not a `sl::DLSSPreset` but a promise to name
+/// one per the mode actually taken ([`resolve`]).
+pub const AUTO: u32 = u32::MAX;
+
+/// `VICTORY_DLSS_PRESET`: the DLSS model for every mode (`sl::DLSSPreset`),
+/// or [`AUTO`] to pick it by the mode.
 pub fn preset(name: &str) -> Option<u32> {
     Some(match name.trim().to_ascii_lowercase().as_str() {
         "" | "default" => 0,
+        "auto" | "recommended" => AUTO,
         "e" => 5,
         "f" => 6,
         "j" => 10,
@@ -92,6 +141,38 @@ pub fn preset(name: &str) -> Option<u32> {
         "m" => 13,
         _ => return None,
     })
+}
+
+/// The model to hand to Streamline for `mode` (`sl::DLSSMode`): `asked`
+/// itself, or, for [`AUTO`], what NVIDIA's own recommendation names per
+/// mode — `M` for performance, `L` for ultra performance, `K` for the rest.
+/// `M` and `L` are the DLSS 4.5 models, whose extra tensor work is free on
+/// cards with native FP8 (RTX 40 and later) and is not on the ones before,
+/// which is why `default` (what the game ships) is left alone.
+pub fn resolve(asked: u32, mode: u32) -> u32 {
+    if asked != AUTO {
+        return asked;
+    }
+    match mode {
+        abi::DLSS_MAX_PERFORMANCE => 13,
+        abi::DLSS_ULTRA_PERFORMANCE => 12,
+        _ => 11,
+    }
+}
+
+/// What the log calls a preset number: the letter the variable takes.
+pub fn preset_name(asked: u32) -> &'static str {
+    match asked {
+        0 => "default",
+        5 => "e",
+        6 => "f",
+        10 => "j",
+        11 => "k",
+        12 => "l",
+        13 => "m",
+        AUTO => "auto",
+        _ => "?",
+    }
 }
 
 /// The name of a `sl::DLSSMode`.
@@ -385,15 +466,72 @@ mod tests {
         assert_eq!(pick_mode([1280, 720], out, |_| None), None);
     }
 
+    /// Series S has no DLAA: its title stops with the scene at that scale.
+    /// Every other mode, and every mode on Series X, stays as asked.
+    #[test]
+    fn series_s_takes_dlaa_at_quality() {
+        let all = [Mode::Dlaa, Mode::Quality, Mode::Balanced, Mode::Performance, Mode::UltraPerformance];
+        assert_eq!(Mode::Dlaa.on_console(true), Mode::Quality);
+        for mode in all {
+            assert_eq!(mode.on_console(false), mode);
+            if mode != Mode::Dlaa {
+                assert_eq!(mode.on_console(true), mode);
+            }
+            // never above the Series S title's own 1280x720 scene
+            let [w, h] = mode.on_console(true).render_size([1920, 1080]);
+            assert!(w <= 1280 && h <= 720, "{mode:?}: {w}x{h}");
+        }
+    }
+
+    #[test]
+    fn one_size_for_every_mode_is_told_with_its_mode() {
+        let out = [1920, 1080];
+        // A driver override: 640x360 for every mode, so a 960x540 scene fits none.
+        let fixed: Vec<(u32, Option<[u32; 2]>)> = MODES.iter().map(|&m| (m, Some([640, 360]))).collect();
+        assert_eq!(pick_mode([960, 540], out, |m| fixed.iter().find(|s| s.0 == m).and_then(|s| s.1)), None);
+        assert_eq!(one_size_for_all(&fixed), Some([640, 360]));
+        assert_eq!(Mode::of_size([640, 360], out), Some(Mode::UltraPerformance));
+        assert_eq!(pick_mode([640, 360], out, |m| fixed.iter().find(|s| s.0 == m).and_then(|s| s.1)), Some(MODES[0]));
+        // Sizes of their own, a missing answer or a single mode: not one size.
+        let s = |mode: u32| optimal_1440p(mode).map(|[w, h]| [w * 3 / 4, h * 3 / 4]);
+        let own: Vec<(u32, Option<[u32; 2]>)> = MODES.iter().map(|&m| (m, s(m))).collect();
+        assert_eq!(one_size_for_all(&own), None);
+        let mut gap = fixed.clone();
+        gap[2].1 = None;
+        assert_eq!(one_size_for_all(&gap), None);
+        assert_eq!(one_size_for_all(&fixed[..1]), None);
+        assert_eq!(one_size_for_all(&[]), None);
+        // Each mode's own scene is found again; a size of none is not.
+        for mode in [Mode::Dlaa, Mode::Quality, Mode::Balanced, Mode::Performance, Mode::UltraPerformance] {
+            assert_eq!(Mode::of_size(mode.render_size(out), out), Some(mode));
+        }
+        assert_eq!(Mode::of_size([1000, 600], out), None);
+    }
+
     #[test]
     fn names_and_presets() {
         assert_eq!(Mode::from_name(" Quality "), Some(Mode::Quality));
         assert_eq!(Mode::from_name("ultra-performance"), Some(Mode::UltraPerformance));
         assert_eq!(Mode::from_name("fast"), None);
         assert_eq!(Mode::Balanced.ffx_mode(), 2);
+        // #663: DLAA only where its full-size scene fits; every other mode unchanged.
+        assert_eq!(Mode::Dlaa.for_scene(false), Mode::Quality);
+        assert_eq!(Mode::Dlaa.for_scene(true), Mode::Dlaa);
+        assert_eq!(Mode::Performance.for_scene(false), Mode::Performance);
         assert_eq!(preset("K"), Some(11));
         assert_eq!(preset("default"), Some(0));
         assert_eq!(preset("a"), None);
+        // `auto` is not a model: it names one per the mode taken.
+        assert_eq!(preset("auto"), Some(AUTO));
+        assert_eq!(resolve(AUTO, abi::DLSS_MAX_PERFORMANCE), 13);
+        assert_eq!(resolve(AUTO, abi::DLSS_ULTRA_PERFORMANCE), 12);
+        assert_eq!(resolve(AUTO, abi::DLSS_MAX_QUALITY), 11);
+        assert_eq!(resolve(AUTO, abi::DLSS_DLAA), 11);
+        // A named model is handed over as it was, whatever the mode.
+        assert_eq!(resolve(12, abi::DLSS_MAX_PERFORMANCE), 12);
+        assert_eq!(preset_name(AUTO), "auto");
+        assert_eq!(preset_name(13), "m");
+        assert_eq!(preset_name(0), "default");
         assert_eq!(sl_mode_name(abi::DLSS_DLAA), "DLAA");
     }
 

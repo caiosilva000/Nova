@@ -5,9 +5,46 @@
 use super::*;
 use std::sync::atomic::AtomicU64;
 
+/// The switch is a size gate, in MiB. Unset or `0` keeps every upload on the
+/// original path; `1` sends every non-empty upload through the copy queue (the
+/// behaviour of the first version); `N` above one only sends uploads of at least
+/// `N` MiB, so small handoffs keep their original position and the queue is only
+/// used where there is enough work to hide.
+fn threshold() -> Option<u64> {
+    static THRESHOLD: OnceLock<Option<u64>> = OnceLock::new();
+    *THRESHOLD.get_or_init(|| {
+        let asked = std::env::var("VICTORY_UPLOAD_QUEUE").ok()?;
+        match asked.trim().parse::<u64>().ok()? {
+            0 => None,
+            1 => Some(0),
+            // A MiB count too large to represent is a mistake in the setting, not a threshold: it
+            // takes the same path as an unreadable one rather than wrapping into a small gate.
+            mebibytes => mebibytes.checked_mul(1 << 20),
+        }
+    })
+}
+
 pub(super) fn on() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_UPLOAD_QUEUE").is_some_and(|v| v == "1"))
+    threshold().is_some()
+}
+
+/// Whether an upload of `total` bytes belongs on the copy queue at this gate.
+pub(super) fn wants(total: u64) -> bool {
+    gate(threshold(), total)
+}
+
+fn gate(threshold: Option<u64>, total: u64) -> bool {
+    match threshold {
+        Some(threshold) => total != 0 && total <= 512 << 20 && total >= threshold,
+        None => false,
+    }
+}
+
+const RETAINED_BYTES: u64 = 256 << 20;
+
+fn bounce_size(total: u64) -> u64 {
+    // Only leave slack when the slot can enter the free pool after DIRECT.
+    if total > RETAINED_BYTES { total } else { total.next_power_of_two().max(4 << 20) }
 }
 
 pub(super) struct Slot {
@@ -99,7 +136,7 @@ pub(super) unsafe fn send(
             };
             if slot.bounce.as_ref().is_none_or(|b| b.1 < total) {
                 slot.bounce = None;
-                let size = total.next_power_of_two().max(4 << 20);
+                let size = bounce_size(total);
                 let buffer = host.uav_buffer(size).ok_or_else(windows::core::Error::empty)?;
                 slot.bounce = Some((buffer, size));
             }
@@ -137,10 +174,13 @@ pub(super) unsafe fn send(
 
 /// Called only after the plan's DIRECT fence, which follows the COPY fence.
 pub(super) fn give_back(slot: Slot) {
+    if slot.bounce.as_ref().is_some_and(|b| b.1 > RETAINED_BYTES) {
+        return; // Never pooled; release without holding the shared queue lock.
+    }
     let mut guard = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(Some(q)) = guard.as_mut() {
         q.free.push(slot);
-        while q.free.iter().map(|s| s.bounce.as_ref().map_or(0, |b| b.1)).sum::<u64>() > 256 << 20 {
+        while q.free.iter().map(|s| s.bounce.as_ref().map_or(0, |b| b.1)).sum::<u64>() > RETAINED_BYTES {
             q.free.pop();
         }
     }
@@ -151,18 +191,104 @@ pub(super) fn fallback() {
 }
 
 pub(super) fn line(frames: f64) {
-    if on() {
+    if let Some(threshold) = threshold() {
         let [sent, bytes, fallback] = [0, 1, 2].map(|i| STATS[i].swap(0, Ordering::Relaxed) as f64 / frames);
-        tracing::info!(
-            "VICTORY_UPLOAD_QUEUE: {sent:.1} uploads/frame, {:.1} MB/frame, {fallback:.1} fallbacks/frame",
-            bytes / 1048576.0
-        );
+        if threshold == 0 {
+            tracing::info!(
+                "VICTORY_UPLOAD_QUEUE: {sent:.1} uploads/frame, {:.1} MB/frame, {fallback:.1} fallbacks/frame",
+                bytes / 1048576.0
+            );
+        } else {
+            tracing::info!(
+                "VICTORY_UPLOAD_QUEUE at {} MiB: {sent:.1} uploads/frame, {:.1} MB/frame, {fallback:.1} fallbacks/frame",
+                threshold >> 20,
+                bytes / 1048576.0
+            );
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_gate_sends_only_what_clears_it() {
+        // Unset and 0 keep every upload on the original path.
+        assert!(!gate(None, 4096));
+        // 1 means every non-empty upload, which is what the first version did.
+        assert!(!gate(Some(0), 0));
+        assert!(gate(Some(0), 1));
+        assert!(gate(Some(0), 4096));
+        // A size gate sends only the large handoffs, and still refuses absurd ones.
+        assert!(!gate(Some(4 << 20), 4096));
+        assert!(gate(Some(4 << 20), 4 << 20));
+        assert!(gate(Some(4 << 20), 8 << 20));
+        assert!(!gate(Some(4 << 20), (512 << 20) + 1));
+    }
+
+    #[test]
+    fn a_threshold_too_large_to_hold_is_not_a_threshold() {
+        // What `threshold` does with its MiB count, without reading the environment (which a test
+        // cannot change once the switch has been read).
+        let from_mib = |mib: u64| match mib {
+            0 => None,
+            1 => Some(0),
+            mib => mib.checked_mul(1 << 20),
+        };
+        assert_eq!(from_mib(0), None);
+        assert_eq!(from_mib(1), Some(0));
+        assert_eq!(from_mib(4), Some(4 << 20));
+        // A count that would wrap must not turn into a small gate.
+        assert_eq!(from_mib(u64::MAX), None);
+        assert_eq!(from_mib(u64::MAX / (1 << 20) + 1), None);
+    }
+
+    #[test]
+    fn rounding_keeps_reusable_classes() {
+        assert_eq!(bounce_size(1), 4 << 20);
+        assert_eq!(bounce_size(129 << 20), RETAINED_BYTES);
+        assert_eq!(bounce_size(RETAINED_BYTES), RETAINED_BYTES);
+        assert_eq!(bounce_size(RETAINED_BYTES + 1), RETAINED_BYTES + 1);
+    }
+
+    #[test]
+    #[ignore = "native D3D12 transfer of 257 MiB; run in an isolated process"]
+    fn unretainable_bounce_has_no_rounding_slack() {
+        let host = host().expect("D3D12 required");
+        const SIZE: usize = 257 << 20;
+        // SAFETY: initialize the entire immutable source before COPY, retain both
+        // resources through DIRECT completion, and only then read or retire.
+        unsafe {
+            let (source, data) = host.upload_buffer(SIZE as u64).unwrap();
+            std::ptr::write_bytes(data, 0x31, SIZE);
+            std::ptr::write_bytes(data.add(SIZE - 16), 0xb7, 16);
+            let slot = send(host, host.queue(), &source, SIZE as u64).unwrap();
+            let bounce = slot.bounce().unwrap();
+            let width = bounce.GetDesc().Width;
+            let back = host.read_back_buffer(32).unwrap();
+            let (alloc, list) = host.make_prelude().unwrap();
+            alloc.Reset().unwrap();
+            list.Reset(&alloc, None).unwrap();
+            list.CopyBufferRegion(&back, 0, bounce, 0, 16);
+            list.CopyBufferRegion(&back, 16, bounce, (SIZE - 16) as u64, 16);
+            list.Close().unwrap();
+            host.queue().ExecuteCommandLists(&[Some(list.cast().unwrap())]);
+            let fence: ID3D12Fence = host.device.CreateFence(0, D3D12_FENCE_FLAG_NONE).unwrap();
+            host.queue().Signal(&fence, 1).unwrap();
+            fence.SetEventOnCompletion(1, HANDLE::default()).unwrap();
+            assert_eq!(fence.GetCompletedValue(), 1);
+            let mut ptr = std::ptr::null_mut();
+            back.Map(0, None, Some(&mut ptr)).unwrap();
+            let got = std::slice::from_raw_parts(ptr.cast::<u8>(),32);
+            assert_eq!(&got[..16], &[0x31;16]);
+            assert_eq!(&got[16..], &[0xb7;16]);
+            back.Unmap(0, None);
+            give_back(slot);
+            assert!(QUEUE.lock().unwrap().as_ref().unwrap().as_ref().unwrap().free.is_empty());
+            assert_eq!(width, SIZE as u64);
+        }
+    }
 
     #[test]
     fn uploads_preserve_bytes_and_reuse_only_after_drawing() {
@@ -187,7 +313,7 @@ mod tests {
                 for (dst, src, len) in [(0, 3, 13), (300, 311, 257), (600, 3, 13)] {
                     list.CopyBufferRegion(&card, dst, bounce, src, len);
                 }
-                list.ResourceBarrier(&[transition(&card, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
+                crate::barstat::rb(&list, &[transition(&card, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
                 list.CopyBufferRegion(&readback, 0, &card, 0, 1024);
                 list.Close().unwrap();
                 host.queue.ExecuteCommandLists(&[Some(list.cast().unwrap())]);

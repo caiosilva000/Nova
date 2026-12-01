@@ -77,9 +77,9 @@ pub fn import(name: &str, address: usize) -> usize {
         "memset" => (2, set as *const () as usize),
         _ => return address,
     };
-    #[cfg(feature = "diagnostics")]
+    #[cfg(any(feature = "diagnostics", feature = "ab"))]
     let on = crate::ab::bit("VICTORY_COPY_BESIDE").is_some() || copies_on();
-    #[cfg(not(feature = "diagnostics"))]
+    #[cfg(not(any(feature = "diagnostics", feature = "ab")))]
     let on = copies_on();
     if !on {
         return address;
@@ -164,53 +164,12 @@ pub(crate) unsafe fn put(to: *mut u8, from: *const u8, n: usize) {
             add(8);
             return;
         }
-        // scarlett-re (§61): descriptor records go in through our view of the page, the block left guarded and clean
-        // (`quiet_descriptors`): 35,086 faults of a run were this copy (descriptor::copy_simple), each opening a block of
-        // shared memory that was then refreshed for bytes only the layer reads.
-        if n != 0 && !overlap(to as usize, from as usize, n) && quiet_descriptors(to, n, |at, offset, len| {
-            std::ptr::copy_nonoverlapping(from.add(offset), at as *mut u8, len)
-        }) {
-            return;
-        }
         if n == 0 || !copies_on() || !crate::watch::guards_any(to as usize, n) || overlap(to as usize, from as usize, n) {
             std::ptr::copy(from, to, n);
             return;
         }
         in_pieces(to as usize, n, |_, _, _| false, |at, offset, len| std::ptr::copy_nonoverlapping(from.add(offset), at as *mut u8, len));
     }
-}
-
-/// scarlett-re (§61): `VICTORY_QUIET_DESCRIPTORS` (on unless `=0`): the layer's own descriptor records in title
-/// memory (`crate::descriptor`: `record`, `copy_simple`, render target views) are written through our view of the page
-/// and the block is not told as written. Nothing but the layer reads those words (the host heaps are written at once
-/// by `mirror`), and the title, copying descriptors later, reads them at its own addresses: the same physical bytes.
-fn quiet_descriptors_on() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("VICTORY_QUIET_DESCRIPTORS").map_or(true, |v| v.trim() != "0"))
-}
-
-/// Writes `[to, to + n)` piece by piece with `put(at, offset, len)`: a piece in a guarded block through our view of
-/// its page (left clean), any other at the title's address. `false` (nothing written): off, or a guarded piece has
-/// no view of ours (the caller writes it as before).
-pub(crate) fn quiet_descriptors(to: *mut u8, n: usize, put: impl Fn(usize, usize, usize)) -> bool {
-    const BLOCK: usize = crate::watch::PAGE;
-    if !quiet_descriptors_on() || !crate::watch::guards_any(to as usize, n) {
-        return false;
-    }
-    let mut offset = 0;
-    while offset < n {
-        let at = to as usize + offset;
-        let len = (BLOCK - at % BLOCK).min(n - offset);
-        // A guarded piece through our view, left clean; where there is none (or the block is not guarded) at the
-        // title's address, as before (a guarded one then faults and is opened, as it always was).
-        if crate::watch::guards_any(at, len) && crate::watch::put_quiet(at / BLOCK, |delta| put(at.wrapping_add(delta), offset, len)) {
-            QUIET_STATS[4].fetch_add(1, Relaxed);
-        } else {
-            put(at, offset, len);
-        }
-        offset += len;
-    }
-    true
 }
 
 /// Whether the two ranges meet, if only in a block (of which only one might
@@ -311,7 +270,7 @@ fn learn(rip: usize, same: bool, can_look: bool) {
 }
 
 /// The file name of the image `address` is in, and where in it.
-fn place(address: usize) -> Option<(String, usize)> {
+pub(crate) fn place(address: usize) -> Option<(String, usize)> {
     use windows_sys::Win32::System::LibraryLoader::{
         GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT, GetModuleFileNameW, GetModuleHandleExW,
     };
@@ -414,171 +373,6 @@ pub(crate) fn store(context: &mut windows_sys::Win32::System::Diagnostics::Debug
     #[cfg(feature = "diagnostics")]
     crate::faultbook::note(crate::faultbook::What::Stored, rip, at / BLOCK, 0);
     true
-}
-
-// scarlett-re (§56): stores of the title's that are engine bookkeeping, read in Ghidra (game_scarlett_master.exe,
-// addresses at the image's preferred base): reference counts, flags and free lists of C++ objects that lie in memory
-// some GPU buffer's copy covers. The GPU reads none of those bytes, so such a store is done through our own view of
-// the page and the block is NOT told as written: it stays guarded and clean, nothing refreshes, reprotects or asks
-// for it. (Our copies keep the old bytes of those fields: nothing on the GPU reads them.)
-// `VICTORY_QUIET_SITES`: 3 (default) all below, 2 not the shared memory allocator, 1 the reference counts only, 0 off.
-// (from, to, level, kind): instructions of the title in [from, to) whose stores are of that kind (None: any).
-const QUIET: [(usize, usize, u8, Option<decode::Kind>); 24] = {
-    use decode::Kind::{Count, Flag};
-    [
-        // FUN_144dd1ca0: release by kind (switch on obj+0xf), LOCK dec of reference counts.
-        (0x1_44dd_1ca0, 0x1_44dd_1d70, 1, Some(Count)),
-        // FUN_144dd1d70: release of two objects, LOCK dec at +0x10.
-        (0x1_44dd_1d70, 0x1_44dd_1dd0, 1, Some(Count)),
-        // FUN_144f38b80: release by kind, LOCK dec at +0x10.
-        (0x1_44f3_8b80, 0x1_44f3_8c80, 1, Some(Count)),
-        // FUN_144e4e3b0: a node of the engine's pool allocator filled, addref (LOCK inc at +0x10).
-        (0x1_44e4_e3d4, 0x1_44e4_e3d5, 1, None),
-        (0x1_44e4_e3b0, 0x1_44e4_e480, 1, Some(Count)),
-        // FUN_140188430: pool allocator, free list.
-        (0x1_4018_849c, 0x1_4018_849d, 1, None),
-        // FUN_144e9d290: `obj+0x9e |= 1` at its start on a drawable-like object (4 LOD pointers at +0x50).
-        (0x1_44e9_d290, 0x1_44e9_d2c0, 2, Some(Flag)),
-        // FUN_144e9d800 (called from it): `item+0x31 |= 0x80` on every item of the object's 4 LOD lists.
-        (0x1_44e9_d800, 0x1_44e9_d900, 2, Some(Flag)),
-        // FUN_144e4e3b0's flag bits on the node and its container.
-        (0x1_44e4_e3b0, 0x1_44e4_e480, 2, Some(Flag)),
-        // Level 3, shared memory (objdump of the exe at each site): the engine's pool allocator's 0x18-byte list
-        // nodes {next, object, u32} and free-list heads, its pool counters.
-        (0x14018849c, 0x14018849d, 3, None), // FUN_140188430: node.next
-        (0x14018849f, 0x1401884a0, 3, None), // FUN_140188430: free-list head = node
-        (0x140188504, 0x140188505, 3, None), // FUN_140188430: node.object
-        (0x14018850d, 0x14018850e, 3, None), // FUN_140188430: node.u32
-        (0x142474afc, 0x142474afd, 3, None), // FUN_142474a90 (same allocator, other pool): node.next
-        (0x142474aff, 0x142474b00, 3, None), // FUN_142474a90: free-list head
-        (0x142474b64, 0x142474b65, 3, None), // FUN_142474a90: node.object
-        (0x142474b6d, 0x142474b6e, 3, None), // FUN_142474a90: node.u32
-        (0x144e9b4d2, 0x144e9b4d3, 3, None), // FUN_144e9b480: list link
-        (0x144e9b4e2, 0x144e9b4e3, 3, None), // FUN_144e9b480: node.next = 0
-        (0x144e9b4e9, 0x144e9b4ea, 3, None), // FUN_144e9b480: node.object
-        (0x144e9b4f6, 0x144e9b4f7, 3, None), // FUN_144e9b480: node.u32
-        (0x144e9b4ff, 0x144e9b500, 3, None), // FUN_144e9b480: list head = node
-        (0x145244e6d, 0x145244e6e, 3, None), // FUN_145244d50: pool item link
-        (0x145244e78, 0x145244e79, 3, None), // FUN_145244d50: lock cmpxchg of the pool counter
-    ]
-};
-const PREFERRED: usize = 0x1_4000_0000;
-
-fn quiet_level() -> u8 {
-    static LEVEL: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
-    *LEVEL.get_or_init(|| std::env::var("VICTORY_QUIET_SITES").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(3))
-}
-
-/// Done quietly; the instruction not understood; no view of ours to write through; a block past its budget (opened
-/// as before).
-pub(crate) static QUIET_STATS: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
-
-/// The most quiet stores into one block in one tick of the system's clock (16 ms, about a frame): the block stays
-/// read-only, so each of them faults (a few microseconds on the title's thread); a block written more often than
-/// this is opened as before, and its next stores run at full speed until it is taken again.
-const QUIET_MOST: u64 = 48;
-/// By block, hashed: (tick << 16) | stores in that tick.
-static QUIET_BUDGET: [AtomicU64; 4096] = [const { AtomicU64::new(0) }; 4096];
-
-fn quiet_budget(block: usize) -> bool {
-    let tick = crate::host::coarse_ms() >> 4;
-    let slot = &QUIET_BUDGET[(block.wrapping_mul(0x9E37_79B9) >> 7) % 4096];
-    let was = slot.load(Relaxed);
-    let n = if was >> 16 == tick & ((1 << 48) - 1) { (was & 0xffff) + 1 } else { 1 };
-    slot.store((tick << 16) | n.min(0xffff), Relaxed);
-    n <= QUIET_MOST
-}
-
-/// The title's image base (0: not known yet) and its end.
-static TITLE: [AtomicUsize; 2] = [const { AtomicUsize::new(0) }; 2];
-
-/// The instruction's address at the image's preferred base, if it is in one of [`QUIET`]'s ranges of this level.
-fn quiet_site(rip: usize) -> Option<usize> {
-    let level = quiet_level();
-    if level == 0 {
-        return None;
-    }
-    let inside = |at: usize| QUIET.iter().any(|&(from, to, l, _)| (from..to).contains(&at) && l <= level);
-    let (base, end) = (TITLE[0].load(Relaxed), TITLE[1].load(Relaxed));
-    let base = if base != 0 && (base..end).contains(&rip) {
-        base
-    } else {
-        use windows_sys::Win32::System::Memory::{MEMORY_BASIC_INFORMATION, VirtualQuery};
-        // SAFETY: plain data filled in by the query.
-        let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
-        // SAFETY: a valid out pointer of the right size.
-        if unsafe { VirtualQuery(rip as *const _, &mut info, size_of_val(&info)) } == 0 {
-            return None;
-        }
-        let base = info.AllocationBase as usize;
-        let at = rip.wrapping_sub(base).wrapping_add(PREFERRED);
-        if !inside(at) {
-            return None;
-        }
-        // Only the title's image has these: kept for the next look (its size: the image's code reaches past them).
-        TITLE[1].store(base + 0x800_0000, Relaxed);
-        TITLE[0].store(base, Relaxed);
-        return Some(at);
-    };
-    let at = rip - base + PREFERRED;
-    inside(at).then_some(at)
-}
-
-/// A faulting store at one of [`QUIET`]'s sites: done through our view of the page, the block left guarded and not
-/// told as written. `false`: not such a store (or it cannot be done so): the fault goes on as before.
-pub(crate) fn quiet_store(context: &mut windows_sys::Win32::System::Diagnostics::Debug::CONTEXT, at: usize) -> bool {
-    let rip = context.Rip as usize;
-    let Some(site) = quiet_site(rip) else {
-        return false;
-    };
-    let mut code = [0u8; 15];
-    let left = 4096 - rip % 4096;
-    let there = crate::host::read_into(rip as *const u8, &mut code) || {
-        let n = left.min(15);
-        n < 15 && crate::host::read_into(rip as *const u8, &mut code[..n])
-    };
-    let Some(store) = there.then(|| decode::store(&code, context)).flatten() else {
-        QUIET_STATS[1].fetch_add(1, Relaxed);
-        return false;
-    };
-    // Of the kind its range is for (a store of another kind there opens the block as before).
-    let level = quiet_level();
-    let kind = store.kind();
-    if !QUIET.iter().any(|&(from, to, l, k)| (from..to).contains(&site) && l <= level && k.is_none_or(|k| k == kind)) {
-        QUIET_STATS[1].fetch_add(1, Relaxed);
-        return false;
-    }
-    const BLOCK: usize = crate::watch::PAGE;
-    let end = store.at.wrapping_add(store.size);
-    if !(store.at..end).contains(&at) || store.at / BLOCK != (end - 1) / BLOCK {
-        QUIET_STATS[1].fetch_add(1, Relaxed);
-        return false;
-    }
-    if !quiet_budget(store.at / BLOCK) {
-        QUIET_STATS[3].fetch_add(1, Relaxed);
-        return false;
-    }
-    let mut done = false;
-    let put = crate::watch::put_quiet(store.at / BLOCK, |delta| {
-        // SAFETY: the bytes the title is storing to, at our view of them.
-        done = unsafe { store.run(context, store.at.wrapping_add(delta)) };
-    });
-    if !put {
-        QUIET_STATS[2].fetch_add(1, Relaxed);
-        return false;
-    }
-    if !done {
-        QUIET_STATS[1].fetch_add(1, Relaxed);
-        return false;
-    }
-    context.Rip += store.len as u64;
-    QUIET_STATS[0].fetch_add(1, Relaxed);
-    true
-}
-
-pub(crate) fn quiet_text(frames: f64) -> String {
-    let q: Vec<f64> = QUIET_STATS.iter().map(|a| a.swap(0, Relaxed) as f64 / frames).collect();
-    format!(" quiet stores/frame (VICTORY_QUIET_SITES={}): {:.0} done (each a fault on the title's thread), {:.0} not understood, {:.0} no view of ours, {:.0} over the block's budget (opened as before); descriptor records put quietly: {:.0};", quiet_level(), q[0], q[1], q[2], q[3], q[4])
 }
 
 #[cfg(test)]

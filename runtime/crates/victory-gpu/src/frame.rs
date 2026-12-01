@@ -14,10 +14,14 @@
 //! once); unset, the title's interval as before. The loader gives the title
 //! the matching frame rate too (`victory_loader::frame_rate`), as the title
 //! would otherwise keep to its 30 with a limiter of its own.
+//!
+//! `VICTORY_FRAME_INTERVAL_DRAWS=<n>` (with one of the two above; unset, as
+//! before): that interval only for frames of the world, the title's own
+//! 33.3 ms for the opening animation, videos and menus ([`frame_drew`]).
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use crate::object::{HRESULT, S_FALSE, S_OK, This};
@@ -31,9 +35,20 @@ const ORIGIN: u32 = 0;
 const TOKEN_ON_TIMEOUT: u32 = 2;
 const SIXTIETH: Duration = Duration::from_micros(16_667);
 
+static TITLE_RATE_PATCH_FAILED: AtomicBool = AtomicBool::new(false);
+
+/// Leave the coupled millisecond override off when the loader could not
+/// patch all of the title's rate and simulation settings.
+pub fn decline_coupled_interval() {
+    TITLE_RATE_PATCH_FAILED.store(true, Ordering::Relaxed);
+}
+
 /// `VICTORY_FRAME_INTERVAL_MS`: the interval asked for in place of the
 /// title's (zero: no wait). Read once.
 fn asked() -> Option<Duration> {
+    if TITLE_RATE_PATCH_FAILED.load(Ordering::Relaxed) {
+        return None;
+    }
     static ASKED: std::sync::OnceLock<Option<Duration>> = std::sync::OnceLock::new();
     *ASKED.get_or_init(|| {
         let spec = std::env::var("VICTORY_FRAME_INTERVAL_MS").ok()?;
@@ -86,6 +101,76 @@ fn interval_override() -> Option<Duration> {
     })
 }
 
+/// `VICTORY_FRAME_INTERVAL_DRAWS=<n>`: with `VICTORY_FRAME_INTERVAL_MS` or
+/// `_US`, the interval asked for only after a frame that ran `n` draws or
+/// more, and the title's own 33.3 ms after the others (from the start, and
+/// again after [`FEW_IN_A_ROW`] of them in a row). Unset: the interval asked
+/// for on every frame, as before. 500 is the line [`crate::world_frame`]
+/// draws between the world and what comes before it.
+///
+/// The title's opening animation and videos are made for its 30 frames a
+/// second. Ticked at 60 (RX 7900 GRE under Wine, borntofrag34/VIctory-7900XTX
+/// run 98, frames compared one by one), 7 of 100 frames in a row of the
+/// animation were the frame before again, a hitch every fourteenth frame,
+/// and 58 of 100 of a video of 24 pictures a second, two and three ticks a
+/// picture by turns. With `=500` (run 100): 98 new frames of 100 and none
+/// shown twice, the world's frames as before; that branch's launcher has
+/// had it on since.
+fn interval_from_draws() -> Option<u64> {
+    static LEAST: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
+    *LEAST.get_or_init(|| {
+        let spec = std::env::var("VICTORY_FRAME_INTERVAL_DRAWS").ok()?;
+        let least = spec.trim().parse::<u64>().ok();
+        match least {
+            Some(least) => tracing::info!(least, "the asked frame interval only for frames of that many draws or more (VICTORY_FRAME_INTERVAL_DRAWS)"),
+            None => tracing::warn!(spec, "VICTORY_FRAME_INTERVAL_DRAWS: expected a number of draws; ignored"),
+        }
+        least
+    })
+}
+
+/// The title's own interval of menus and videos.
+const THIRTIETH: Duration = Duration::from_micros(33_333);
+
+/// Frames in a row under the line before the title's own interval comes
+/// back: a frame of the world can count few draws (its lists may be
+/// translated into the frame after), and without this the clock changed
+/// 183 times in 100 s (run 99).
+const FEW_IN_A_ROW: u64 = 30;
+
+/// The interval after `few` frames in a row under the line, `fast` being
+/// the one asked for.
+fn by_draws(few: u64, fast: Duration) -> Duration {
+    if few >= FEW_IN_A_ROW { THIRTIETH.max(fast) } else { fast }
+}
+
+/// At a present: the frame ran `draws` draws on the host. The clock ticks by
+/// what [`interval_from_draws`] says of it from now on.
+pub(crate) fn frame_drew(draws: u64) {
+    let (Some(least), Some(fast)) = (interval_from_draws(), asked().or_else(interval_override)) else {
+        return;
+    };
+    // From the start as after many frames under the line: the opening.
+    static FEW: AtomicU64 = AtomicU64::new(u64::MAX / 2);
+    let few = if draws < least {
+        FEW.fetch_add(1, Ordering::Relaxed) + 1
+    } else {
+        FEW.store(0, Ordering::Relaxed);
+        0
+    };
+    let wanted = by_draws(few, fast);
+    let mut clock = clock();
+    let Some(c) = clock.as_mut() else { return };
+    if c.interval == wanted {
+        return;
+    }
+    // As a new interval set by the title: from now, after the last tick
+    // handed out.
+    let first = LAST.iter().map(|t| t.load(Ordering::Relaxed)).max().unwrap_or(0);
+    *c = Clock { start: Instant::now(), interval: wanted, first };
+    tracing::info!(interval = ?wanted, draws, "frame interval by the frame's draws (VICTORY_FRAME_INTERVAL_DRAWS)");
+}
+
 /// Device method: a frame every `length` microseconds. The period is how
 /// many intervals a frame may take to reach the display (pipeline depth),
 /// not part of the rate.
@@ -100,8 +185,9 @@ pub(crate) extern "system" fn set_interval(
         0 => SIXTIETH,
         us => Duration::from_micros(u64::from(us)),
     };
-    // VICTORY_FRAME_INTERVAL_MS (with the title's own rate patched to match)
-    // first, then VICTORY_FRAME_INTERVAL_US (our clock alone).
+    // VICTORY_FRAME_INTERVAL_MS first, then VICTORY_FRAME_INTERVAL_US.
+    // The loader patches the title's own rate to the same interval, so its
+    // limiter does not keep a 33.3 ms tick under a 1 ms clock.
     let interval = asked().or_else(interval_override).unwrap_or(asked_by_title);
     tracing::info!(?interval, title = ?asked_by_title, period, flags, "frame interval");
     // A new interval starts from now, after the last tick handed out.
@@ -220,6 +306,7 @@ pub(crate) extern "system" fn wait(
         add(C::PaceWaits, 1);
         add(C::PaceUs, wait.min(limit).as_micros() as u64);
     }
+    pace::waited(kind, timeout_ms, flags, hr, wait.min(limit));
     // A frame begun on a time-out takes no tick: its flip still does.
     if origin && (hr == S_OK || flags & TOKEN_ON_TIMEOUT != 0) {
         // Tokens count frames (consecutive), not ticks.
@@ -246,7 +333,8 @@ pub(crate) extern "system" fn wait(
 
 /// How even the frames are (`VICTORY_TIMER_LOG=1`): the times between frame
 /// beginnings, logged every 5 s by bands, with the pairs of a short frame
-/// next to a long one (a 16/33 alternation shows as many of them).
+/// next to a long one (a 16/33 alternation shows as many of them), and
+/// the frame waits by kind, time-out and how they ended.
 mod pace {
     use std::sync::Mutex;
     use std::time::{Duration, Instant};
@@ -270,6 +358,51 @@ mod pace {
     fn on() -> bool {
         static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         *ON.get_or_init(|| std::env::var("VICTORY_TIMER_LOG").is_ok_and(|v| v.trim() == "1"))
+    }
+
+    /// Waits of the last 5 s by kind, time-out, flags and how they ended:
+    /// (kind, timeout_ms, flags, ended) with their count and sleep.
+    struct Waits {
+        since: Instant,
+        by: Vec<((u32, u32, u32, &'static str), u32, Duration)>,
+    }
+
+    static WAITS: Mutex<Option<Waits>> = Mutex::new(None);
+
+    /// A frame wait ended (`slept`: how long it slept).
+    pub(super) fn waited(kind: u32, timeout_ms: u32, flags: u32, hr: super::HRESULT, slept: Duration) {
+        if !on() {
+            return;
+        }
+        let ended = match (hr == super::TIMEOUT, slept.is_zero()) {
+            (true, _) => "timed out",
+            (false, true) => "at once",
+            (false, false) => "slept to the tick",
+        };
+        let key = (kind, timeout_ms, flags, ended);
+        let now = Instant::now();
+        let mut waits = WAITS.lock().unwrap_or_else(|e| e.into_inner());
+        let w = waits.get_or_insert_with(|| Waits { since: now, by: Vec::new() });
+        match w.by.iter_mut().find(|(k, ..)| *k == key) {
+            Some((_, n, sum)) => {
+                *n += 1;
+                *sum += slept;
+            }
+            None => w.by.push((key, 1, slept)),
+        }
+        if now - w.since >= Duration::from_secs(5) {
+            let list = w
+                .by
+                .iter()
+                .map(|((kind, timeout_ms, flags, ended), n, sum)| {
+                    format!("kind {kind} time-out {timeout_ms} ms flags {flags:#x} {ended}: {n}, {:.1} ms slept", sum.as_secs_f64() * 1e3)
+                })
+                .collect::<Vec<_>>()
+                .join("; ");
+            tracing::info!("frame waits in the last 5 s: {list}");
+            w.since = now;
+            w.by.clear();
+        }
     }
 
     pub(super) fn begun() {
@@ -347,6 +480,20 @@ mod tests {
         assert_eq!(parse_ms("1001"), None);
         assert_eq!(parse_ms("NaN"), None);
         assert_eq!(parse_ms("fast"), None);
+    }
+
+    #[test]
+    fn few_draws_in_a_row_give_the_titles_interval_back() {
+        let sixty = Duration::from_micros(16_667);
+        assert_eq!(by_draws(0, sixty), sixty);
+        assert_eq!(by_draws(FEW_IN_A_ROW - 1, sixty), sixty);
+        assert_eq!(by_draws(FEW_IN_A_ROW, sixty), THIRTIETH);
+        assert_eq!(by_draws(u64::MAX / 2, sixty), THIRTIETH);
+        // Uncapped (0 or 1 ms): the videos still at 30.
+        assert_eq!(by_draws(FEW_IN_A_ROW, Duration::ZERO), THIRTIETH);
+        // An interval longer than the title's is kept.
+        let twentieth = Duration::from_millis(50);
+        assert_eq!(by_draws(FEW_IN_A_ROW, twentieth), twentieth);
     }
 
     #[test]

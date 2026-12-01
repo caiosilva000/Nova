@@ -37,11 +37,13 @@
 //!
 //! Why our own view: a heap opened from an address holds the pages it was
 //! opened on: the title could not unmap, decommit or protect them while it
-//! stands. Opened on our view, the title's own views stay free to change.
-//! When the title maps other pages at such an address, what is in place
-//! there is let go (`crate::inplace::title_memory_freeing`) and the region
-//! forgotten; the view of ours stays (shortcut: it is never unmapped, a
-//! few hundred MB of address space at most).
+//! stands. Opened on our view, the title's own views stay free to change: a
+//! section page's commit is shared by its views and survives unmapping one of
+//! them, and the test reprotects a title view and unmaps another under the
+//! heap while the placed buffer still reads the section's pages. When the
+//! title maps other pages at such an address, what is in place there is let go
+//! (`crate::inplace::title_memory_freeing`) and the region forgotten; our view
+//! itself goes when its last placed buffer and heap do (`SectionView`).
 //!
 //! What it assumes: the CPU steps of ours that read this memory at
 //! submission (fills of constant buffers, the title's buffer copies done on
@@ -54,9 +56,8 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use windows::Win32::Graphics::Direct3D12::*;
-use windows_sys::Win32::System::Memory as mem;
 
-use crate::inplace::{Placed, cover, stretch};
+use crate::inplace::{Placed, cover, native_stretch};
 
 const K64: u64 = 64 << 10;
 
@@ -72,26 +73,56 @@ const MOST: u64 = 512 << 20;
 /// and windows of title memory in the title's 32-bit graphics memory, view
 /// memory that is one stretch of a section, used in place); unset or
 /// anything else: off, everything as before.
+fn parse_mode(raw: Option<&str>) -> Option<bool> {
+    match raw.map(str::trim).map(str::to_ascii_lowercase).as_deref() {
+        Some("1" | "true" | "on") => Some(true),
+        Some("0" | "false" | "off") => Some(false),
+        _ => None,
+    }
+}
+
+fn is_ampere_adapter_name(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    if lower.contains("rtx 30") || lower.contains("cmp ") || lower.contains("a100") || lower.contains("a40") || lower.contains("a6000") || lower.contains("a10") {
+        return true;
+    }
+    if lower.contains("nvidia") {
+        for token in ["ga102", "ga103", "ga104", "ga106", "ga107"] {
+            if lower.contains(token) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn resolve_port_mode(raw: Option<&str>, adapter_name: Option<&str>) -> bool {
+    match parse_mode(raw) {
+        Some(explicit) => explicit,
+        None => !adapter_name.is_some_and(is_ampere_adapter_name),
+    }
+}
+
 pub(crate) fn on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     // Read once, here: the switch of renderer port #1.
-    *ON.get_or_init(|| std::env::var("VICTORY_PORT_CONSTANTS").is_ok_and(|v| matches!(v.trim(), "1" | "2")))
-}
-
-/// scarlett-re (§66): `VICTORY_PORT_CONSTANTS=2`: only the chunk area of per-draw constants (one reservation of its
-/// own: write-combined, read and run by the GPU, never written by it) in place; the rest of the heap (the 174 MB
-/// buffer the skinning passes write) stays a copy in the card's memory. Upstream's port of the whole heap made the
-/// GPU wait (its reads and writes over the bus); the constants are read only.
-fn chunks_only() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("VICTORY_PORT_CONSTANTS").is_ok_and(|v| v.trim() == "2"))
+    *ON.get_or_init(|| {
+        let raw = std::env::var("VICTORY_PORT_CONSTANTS").ok();
+        let adapter_name = victory_shader::emit::host::hardware_adapter().map(|(_, name, _)| name);
+        resolve_port_mode(raw.as_deref(), adapter_name.as_deref())
+    })
 }
 
 /// A stretch of title memory opened as a heap through a view of ours.
 struct Region {
     start: u64,
     end: u64,
+    /// The section the stretch is a run of (the runtime's handle number, for a section close).
+    section: usize,
     heap: ID3D12Heap,
+    /// Our own view of the stretch; the heap was opened on it and every placed buffer keeps it
+    /// alive, so the title's own views of the same pages stay free to change.
+    view: std::sync::Arc<crate::inplace::SectionView>,
 }
 
 // SAFETY: D3D12 heaps are free-threaded.
@@ -115,7 +146,6 @@ static STATS: [AtomicU64; 13] = [const { AtomicU64::new(0) }; 13];
 /// memory.
 pub(crate) fn wanted(at: u64, len: u64) -> bool {
     on() && at.checked_add(len).is_some_and(|end| end <= LOW && len > 0)
-        && (!chunks_only() || crate::chunks::area_now().is_some_and(|(a, b)| a as u64 <= at && at + len <= b as u64))
 }
 
 /// Title memory `[start, start + len)` in place, if [`wanted`] and the
@@ -141,6 +171,12 @@ pub(crate) fn place_for(start: u64, len: u64, window: bool) -> Option<Placed> {
             Some(placed)
         }
         Err((at, why)) => {
+            let reason = match at {
+                3 | 4 => crate::residency::NoDirect::NotOpenable,
+                5 | 6 => crate::residency::NoDirect::HostRefused,
+                _ => crate::residency::NoDirect::HostUnavailable,
+            };
+            crate::residency::direct_refused(len, reason);
             let n = STATS[at].fetch_add(1, Ordering::Relaxed) + 1;
             if n <= 8 || n.is_power_of_two() {
                 tracing::warn!(start = format_args!("{start:#x}"), len, window, why, "renderer port 1: title memory not in place, a copy as before");
@@ -174,18 +210,22 @@ pub(crate) fn place_in(device: &ID3D12Device, start: u64, len: u64) -> Result<Pl
     let buffer = crate::inplace::place(device, &region.heap, at - region.start, end - at).map_err(|e| (6, format!("no buffer placed in the region: {e}")))?;
     // SAFETY: a live buffer.
     let gpu = unsafe { buffer.GetGPUVirtualAddress() } + (start - at);
-    Ok(Placed { buffer, heap: region.heap.clone(), gpu, bias: start - at })
+    Ok(Placed { buffer, heap: region.heap.clone(), gpu, bias: start - at, keep: Some(region.view.clone()) })
 }
 
 /// Opens the stretch around `[at, end)` (64 KiB aligned) as a heap through
 /// a view of ours of the same pages.
 fn open_region(device: &ID3D12Device, at: u64, end: u64) -> Result<Region, (usize, String)> {
-    let Some((first, bytes, section, offset)) = stretch(at as usize, (end - at) as usize) else {
-        return Err((3, format!("not one stretch of a section: {:?}", cover(at as usize, (end - at) as usize))));
+    let Some(stretch) = native_stretch(at as usize, (end - at) as usize) else {
+        let c = cover(at as usize, (end - at) as usize);
+        if c == crate::inplace::Cover::Scattered {
+            tracing::info!(layout = %crate::inplace::cover_layout(at as usize, (end - at) as usize), "renderer port 1: the scattered stretch's views");
+        }
+        return Err((3, format!("not one native-import-eligible stretch of a section: {c:?}")));
     };
     // The whole stretch, kept to what may be ported: the next buffer in it
     // finds the region made.
-    let (mut first, mut bytes, mut offset) = (first as u64, bytes as u64, offset);
+    let (mut first, mut bytes, mut offset) = (stretch.first as u64, stretch.bytes as u64, stretch.offset);
     if first < LOW && first + bytes > LOW {
         bytes = LOW.saturating_sub(first);
     }
@@ -200,54 +240,30 @@ fn open_region(device: &ID3D12Device, at: u64, end: u64) -> Result<Region, (usiz
     if first > at || first + bytes < end || offset % K64 != 0 {
         return Err((3, format!("the stretch {first:#x}+{bytes:#x} does not hold it")));
     }
-    // SAFETY: the section of a view the title has; the runtime keeps its
-    // handle open while a view of it is there, and the range is inside it.
-    let view = unsafe { mem::MapViewOfFile(section as _, mem::FILE_MAP_WRITE, (offset >> 32) as u32, offset as u32, bytes as usize) }.Value as usize;
-    if view == 0 {
-        return Err((5, format!("no view of the stretch: {}", std::io::Error::last_os_error())));
-    }
-    let unmap = || {
-        // SAFETY: our own view, nothing opened on it.
-        unsafe { mem::UnmapViewOfFile(mem::MEMORY_MAPPED_VIEW_ADDRESS { Value: view as *mut _ }) };
+    let section = stretch.section as usize;
+    // Our own view of the stretch (a view of the section the runtime made; its handle stays open
+    // while the title has a view of it). The view is unmapped when the last placed buffer that
+    // holds it goes, not before.
+    let Some(view) = crate::inplace::SectionView::map(section, offset, bytes as usize) else {
+        return Err((5, format!("no view of the stretch: {bytes:#x} bytes at offset {offset:#x}")));
     };
-    if !committed(view, bytes as usize) {
-        unmap();
+    if !crate::inplace::committed(view.base(), bytes as usize) {
         return Err((4, "pages of the stretch are not committed".to_owned()));
     }
-    match crate::inplace::open(device, crate::inplace::From::Part(view, bytes as usize)) {
+    match crate::inplace::open(device, crate::inplace::From::Part(view.base(), bytes as usize)) {
         Ok(heap) => {
             tracing::info!(
                 start = format_args!("{first:#x}"),
                 bytes,
-                section = format_args!("{section:#x}"),
+                section = format_args!("{:p}", stretch.section),
                 offset = format_args!("{offset:#x}"),
-                view = format_args!("{view:#x}"),
+                view = format_args!("{:#x}", view.base()),
                 "renderer port 1: a stretch of the title's graphics memory opened as a host heap through a view of ours"
             );
-            // shortcut: the view stays mapped for good (the heap holds its
-            // pages while anything names it).
-            Ok(Region { start: first, end: first + bytes, heap })
+            Ok(Region { start: first, end: first + bytes, section, heap, view })
         }
-        Err(e) => {
-            unmap();
-            Err((5, format!("refused by the host: {e}")))
-        }
+        Err(e) => Err((5, format!("refused by the host: {e}"))),
     }
-}
-
-/// Whether every page of `[at, at + len)` is committed.
-fn committed(at: usize, len: usize) -> bool {
-    let mut here = at;
-    while here < at + len {
-        // SAFETY: plain data filled in by the query.
-        let mut info: mem::MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
-        // SAFETY: a valid out pointer of the right size.
-        if unsafe { mem::VirtualQuery(here as *const _, &mut info, size_of_val(&info)) } == 0 || info.State != mem::MEM_COMMIT {
-            return false;
-        }
-        here = (info.BaseAddress as usize).saturating_add(info.RegionSize);
-    }
-    true
 }
 
 fn bounds(regions: &[Region]) {
@@ -271,6 +287,21 @@ pub(crate) fn forget(at: usize, len: usize) {
     bounds(&regions);
 }
 
+/// Whether any region is ported at all (a quick look).
+pub(crate) fn holds_any() -> bool {
+    BOUNDS[1].load(Ordering::Relaxed) != 0
+}
+
+/// The runtime let go of `section`: the regions over it are forgotten, so no heap or view of
+/// ours outlives the section it came from. What is placed there is let go by the caller
+/// (`crate::inplace::title_memory_section_gone`).
+pub(crate) fn section_gone(section: usize) {
+    let mut regions = REGIONS.lock().unwrap_or_else(|e| e.into_inner());
+    let before = regions.len();
+    regions.retain(|r| r.section != section);
+    STATS[7].fetch_add((before - regions.len()) as u64, Ordering::Relaxed);
+    bounds(&regions);
+}
 /// Whether `[at, at + len)` touches ported memory (a quick look).
 fn touches(at: usize, len: usize) -> bool {
     let hi = BOUNDS[1].load(Ordering::Relaxed);
@@ -324,6 +355,7 @@ pub(crate) fn log(frames: f64) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use windows_sys::Win32::System::Memory as mem;
 
     /// Only the title's 32-bit memory is asked for.
     #[test]
@@ -366,6 +398,7 @@ mod tests {
                 std::ptr::null(),
             );
             assert!(!section.is_null());
+            crate::inplace::title_memory_section(section as usize, (8 * K) as u64, true);
             let hole = mem::VirtualAlloc2(process, std::ptr::null(), 8 * K, mem::MEM_RESERVE | mem::MEM_RESERVE_PLACEHOLDER, mem::PAGE_NOACCESS, std::ptr::null_mut(), 0)
                 .cast::<u8>();
             assert!(!hole.is_null());
@@ -396,16 +429,59 @@ mod tests {
             let second = place_in(&device, base + 6 * K as u64, 100).unwrap_or_else(|e| panic!("not placed: {e:?}"));
             assert_eq!(REGIONS.lock().unwrap().len(), regions, "one region for the stretch");
             assert_eq!(second.bias, 0);
-            // The title's views may change under the heap.
+            // The title's own views may change under the heap: ours is a view of the section,
+            // not of their placeholders. Protect one read-only and unmap the other; the placed
+            // buffer reads the section's committed pages all the same. What the placed buffer
+            // must still read is saved first: after the title's view is unmapped its address
+            // range is a placeholder, and reading it on the CPU (as a comparison against it
+            // would) faults - which is exactly what the placed buffer must not do.
+            let expected: Vec<u8> = std::slice::from_raw_parts(start as *const u8, len as usize).to_vec();
+            let mut old = 0;
+            assert_ne!(
+                mem::VirtualProtect(views[0].Value, 256, mem::PAGE_READONLY, &mut old),
+                0,
+                "the title's view can be made read-only under the heap"
+            );
+            assert_ne!(mem::VirtualProtect(views[0].Value, 256, mem::PAGE_READWRITE, &mut old), 0);
+            assert_ne!(
+                mem::UnmapViewOfFile2(process, views[1], mem::MEM_PRESERVE_PLACEHOLDER),
+                0,
+                "the title's view can be unmapped under the heap"
+            );
+            let got = rig.fetch(&placed.buffer, placed.bias, len as usize).unwrap();
+            assert!(got == expected, "the card still reads the section's pages after the title's view went");
+            // The section going away does not take the placed buffer's own view with it.
+            crate::port::section_gone(section as usize);
+            let got = rig.fetch(&placed.buffer, placed.bias, len as usize).unwrap();
+            assert!(got == expected, "the placed buffer keeps its pages");
             drop((placed, second));
             forget(base as usize, 8 * K);
-            for view in views {
-                assert!(mem::UnmapViewOfFile2(process, view, mem::MEM_PRESERVE_PLACEHOLDER) != 0, "the title's own view can be unmapped");
-            }
+            assert!(mem::UnmapViewOfFile2(process, views[0], mem::MEM_PRESERVE_PLACEHOLDER) != 0, "the title's own view can be unmapped");
             crate::inplace::views_gone(base as usize, 8 * K);
             mem::VirtualFree(hole.cast(), 0, mem::MEM_RELEASE);
             mem::VirtualFree(hole.add(3 * K).cast(), 0, mem::MEM_RELEASE);
+            crate::inplace::title_memory_section_gone(section as usize);
             windows_sys::Win32::Foundation::CloseHandle(section);
         }
+    }
+
+    #[test]
+    fn parse_mode_handles_explicit_values_and_defaults_to_none() {
+        assert_eq!(parse_mode(Some("1")), Some(true));
+        assert_eq!(parse_mode(Some(" true ")), Some(true));
+        assert_eq!(parse_mode(Some("ON")), Some(true));
+        assert_eq!(parse_mode(Some("0")), Some(false));
+        assert_eq!(parse_mode(Some("off")), Some(false));
+        assert_eq!(parse_mode(Some("auto")), None);
+        assert_eq!(parse_mode(None), None);
+    }
+
+    #[test]
+    fn resolve_port_mode_disables_default_on_ampere_but_honors_explicit_override() {
+        assert!(!resolve_port_mode(None, Some("NVIDIA GeForce RTX 3090")));
+        assert!(!resolve_port_mode(Some("auto"), Some("NVIDIA GeForce RTX 3060 Ti")));
+        assert!(resolve_port_mode(Some("1"), Some("NVIDIA GeForce RTX 3090")));
+        assert!(!resolve_port_mode(Some("0"), Some("NVIDIA GeForce RTX 4090")));
+        assert!(resolve_port_mode(None, Some("NVIDIA GeForce RTX 4090")));
     }
 }

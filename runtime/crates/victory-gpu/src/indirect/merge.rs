@@ -217,9 +217,7 @@ impl Held {
         // recorded since: everything that records records this first); the
         // run's records are in `buffer`, which `self` holds; the signature
         // is cached for the process.
-        let stamp = crate::host::gpuprof::before(list, 1, || Some("title indirect runs joined by the layer".into())); // scarlett-re
         unsafe { list.ExecuteIndirect(&self.signature, run.records, &self.buffer, run.at, None, 0) };
-        crate::host::gpuprof::after(list, stamp); // scarlett-re
     }
 }
 

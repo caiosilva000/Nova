@@ -99,11 +99,12 @@ pub(crate) fn presented(change: impl Fn(&str, bool, bool)) {
     let (mean, median, most) = summary(&mut p.frames);
     let on: Vec<&str> = asked.switches.iter().enumerate().filter(|(n, _)| was >> n & 1 != 0).map(|(_, s)| s.as_str()).collect();
     tracing::info!(
-        "A/B phase {} bits {was} on [{}]: {} frames, mean {mean:.1} ms, median {median:.1}, p90 {most:.1}, {:.0} draws a frame",
+        "A/B phase {} bits {was} on [{}]: {} frames, mean {mean:.1} ms, median {median:.1}, p90 {most:.1}, {:.0} draws a frame; the next begins after frame {}",
         p.number,
         on.join(" "),
         p.frames.len(),
-        p.draws as f64 / p.frames.len().max(1) as f64
+        p.draws as f64 / p.frames.len().max(1) as f64,
+        crate::queue::presented()
     );
     for (n, switch) in asked.switches.iter().enumerate() {
         change(switch, was >> n & 1 != 0, will >> n & 1 != 0);
@@ -111,6 +112,24 @@ pub(crate) fn presented(change: impl Fn(&str, bool, bool)) {
     BITS.store(will, Relaxed);
     (p.number, p.began, p.draws) = (number, now, 0);
     p.frames.clear();
+    drop(phase);
+    // What other crates hung on a switch, told once it changed ([`on_change`]).
+    let hooks = HOOKS.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    for (n, switch) in asked.switches.iter().enumerate() {
+        if was >> n & 1 != will >> n & 1 {
+            hooks.iter().for_each(|hook| hook(switch, will >> n & 1 != 0));
+        }
+    }
+}
+
+/// Called with a switch and its new value after it changes ([`on_change`]).
+static HOOKS: Mutex<Vec<fn(&str, bool)>> = Mutex::new(Vec::new());
+
+/// `hook` is told every change of a switch that changes while the title runs,
+/// after it changed: for switches another crate reads (the title's processors,
+/// `victory-hle`), which cannot wait for a present to look again.
+pub(crate) fn on_change(hook: fn(&str, bool)) {
+    HOOKS.lock().unwrap_or_else(|e| e.into_inner()).push(hook);
 }
 
 #[cfg(test)]

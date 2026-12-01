@@ -44,26 +44,6 @@ pub(super) struct Store {
     locked: bool,
 }
 
-/// scarlett-re (§56): what kind of bookkeeping store this is.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub(super) enum Kind {
-    /// A locked add, sub, inc, dec or xadd of 4 or 8 bytes: a reference count.
-    Count,
-    /// An `or` or `and` of one byte: a flag.
-    Flag,
-    Other,
-}
-
-impl Store {
-    pub(super) fn kind(&self) -> Kind {
-        match self.op {
-            Op::Alu { alu: Alu::Add | Alu::Sub, .. } | Op::Xadd(_) if self.locked && (self.size == 4 || self.size == 8) => Kind::Count,
-            Op::Alu { alu: Alu::Or | Alu::And, .. } if self.size == 1 => Kind::Flag,
-            _ => Kind::Other,
-        }
-    }
-}
-
 fn general(c: &CONTEXT, number: usize) -> u64 {
     match number {
         0 => c.Rax,

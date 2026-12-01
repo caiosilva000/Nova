@@ -14,7 +14,7 @@
 
 use windows::Win32::Graphics::Direct3D12::*;
 
-use super::{Clamp, uav_barrier};
+use super::{Clamp, pre_clamp_barriers};
 use crate::host::transition;
 
 /// The jobs of one pass.
@@ -94,15 +94,17 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
             record[1] = g.y;
             record[2] = g.z;
         } else {
+            // The console supplies only X for mesh dispatches.
             if (record[0] > 65535u) {
                 record[0] = 0;
                 record[1] = 0;
                 record[2] = 0;
+            } else {
+                record[1] = 1;
+                record[2] = 1;
             }
             asked = record[0];
-            record[1] = min(record[1], 1u);
-            record[2] = min(record[2], 1u);
-            cost = record[0] * record[1] * record[2] * 128u;
+            cost = record[0] * 128u;
         }
         cost *= job.x >> 16;
     }
@@ -257,18 +259,75 @@ impl Table {
     }
 }
 
+/// Title ranges shaders were declared to write since a pass was recorded
+/// (`VICTORY_INDIRECT_BATCH=3`): a record in none of them is as the pass
+/// read it. Past [`WriteLog::MOST`] ranges every record counts as written.
+#[derive(Default)]
+pub(crate) struct WriteLog {
+    /// Start and end of each range.
+    ranges: Vec<(u64, u64)>,
+    full: bool,
+}
+
+impl WriteLog {
+    const MOST: usize = 4096;
+
+    /// Shaders may write `len` bytes from `address` on.
+    pub(crate) fn note(&mut self, address: u64, len: u64) {
+        let end = address.saturating_add(len);
+        if self.full || end == address {
+            return;
+        }
+        // The same views are declared by dispatch after dispatch.
+        if let Some(last) = self.ranges.last_mut()
+            && address <= last.1
+            && last.0 <= end
+        {
+            *last = (last.0.min(address), last.1.max(end));
+            return;
+        }
+        if self.ranges.iter().any(|&(a, b)| a <= address && end <= b) {
+            return;
+        }
+        if self.ranges.len() == Self::MOST {
+            self.ranges = Vec::new();
+            self.full = true;
+            return;
+        }
+        self.ranges.push((address, end));
+    }
+
+    /// Whether shaders may have written any of `len` bytes from `address` on.
+    pub(crate) fn touches(&self, address: u64, len: u64) -> bool {
+        let end = address.saturating_add(len);
+        self.full || self.ranges.iter().any(|&(a, b)| address < b && a < end)
+    }
+}
+
 /// Records the pass over the table at `jobs` (a host address) into `dst`,
-/// which is in state `before` and left in `INDIRECT_ARGUMENT`: after every
-/// earlier shader write (the title's argument passes), before what reads
-/// the clamped records.
+/// which is in state `before` and left in `INDIRECT_ARGUMENT`: ordered after
+/// earlier shader writes to `source_bufs` (the title's argument passes) and
+/// `budget.0` (earlier clamps on this list) when `wait` is set, before what
+/// reads the clamped records.
 pub(super) fn record(
     c: &Clamp,
     l: &ID3D12GraphicsCommandList,
     (dst, before): (&ID3D12Resource, D3D12_RESOURCE_STATES),
-    budget: u64,
-    sources: [u64; SOURCES],
+    (budget_buf, budget_gpu): (&ID3D12Resource, u64),
+    (source_bufs, sources): (&[&ID3D12Resource], [u64; SOURCES]),
     jobs: u64,
+    wait: bool,
 ) {
+    #[cfg(feature = "diagnostics")]
+    let waits = crate::copystat::barrier_test() & 2 == 0;
+    #[cfg(not(feature = "diagnostics"))]
+    let waits = true;
+    let mut uavs: [&ID3D12Resource; SOURCES + 1] = [budget_buf; SOURCES + 1];
+    let n = source_bufs.len().min(SOURCES);
+    uavs[..n].copy_from_slice(&source_bufs[..n]);
+    uavs[n] = budget_buf;
+    let (first, first_len) =
+        pre_clamp_barriers::<{ SOURCES + 2 }>(&uavs[..=n], dst, before, wait && waits);
     let after = transition(
         dst,
         D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
@@ -277,10 +336,7 @@ pub(super) fn record(
     // SAFETY: an open list; our root signature and pipeline; live buffers:
     // the sources and the table are read in the common state (promoted).
     unsafe {
-        l.ResourceBarrier(&[
-            uav_barrier(),
-            transition(dst, before, D3D12_RESOURCE_STATE_UNORDERED_ACCESS),
-        ]);
+        crate::barstat::rb(l, &first[..first_len]);
         l.SetComputeRootSignature(&c.root);
         l.SetPipelineState(&c.pso);
         for (i, source) in sources.into_iter().enumerate() {
@@ -288,12 +344,47 @@ pub(super) fn record(
         }
         l.SetComputeRootShaderResourceView(SOURCES as u32, jobs);
         l.SetComputeRootUnorderedAccessView(SOURCES as u32 + 1, dst.GetGPUVirtualAddress());
-        l.SetComputeRootUnorderedAccessView(SOURCES as u32 + 2, budget);
-        let __gp = crate::host::gpuprof::span(&*l, "layer: indirect batch pass"); // scarlett-re
+        l.SetComputeRootUnorderedAccessView(SOURCES as u32 + 2, budget_gpu);
         l.Dispatch(JOBS.div_ceil(64), 1, 1);
-        crate::host::gpuprof::end(__gp); // scarlett-re
-        // Nothing else the pass writes is read before the next full wait
-        // (the budget, by the next pass): only the records have to be there.
-        l.ResourceBarrier(&[after]);
+        // `dst`'s transition makes the clamped records visible to
+        // `ExecuteIndirect`; `budget_buf` is ordered by the next clamp's
+        // scoped UAV barrier or `card_budget_out`'s copy transition.
+        crate::barstat::rb(l, &[after]);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::WriteLog;
+
+    #[test]
+    fn write_log() {
+        let mut log = WriteLog::default();
+        assert!(!log.touches(0x1000, 16));
+        log.note(0x1000, 0x100);
+        log.note(0x1000, 0x100);
+        log.note(0x1080, 0x100);
+        assert_eq!(log.ranges, [(0x1000, 0x1180)]);
+        assert!(log.touches(0x1170, 16));
+        assert!(log.touches(0xff8, 16));
+        assert!(!log.touches(0x1180, 16));
+        assert!(!log.touches(0xff0, 16));
+        log.note(0x8000, 0);
+        assert!(!log.touches(0x8000, 4));
+        log.note(0x9000, 0x10);
+        log.note(0x1010, 0x10);
+        assert_eq!(log.ranges, [(0x1000, 0x1180), (0x9000, 0x9010)]);
+    }
+
+    #[test]
+    fn write_log_full() {
+        let mut log = WriteLog::default();
+        for i in 0..WriteLog::MOST as u64 {
+            log.note(i * 0x100, 0x10);
+        }
+        assert!(!log.touches(0x80, 16));
+        log.note(u64::MAX - 0x100, 0x10);
+        assert!(log.full);
+        assert!(log.touches(0x80, 16));
     }
 }
