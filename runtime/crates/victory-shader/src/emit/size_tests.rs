@@ -64,6 +64,7 @@ fn build(words: &[u32], srv: (u8, u32)) -> Result<HostShader, ShaderError> {
         mesh_stride: 0,
     })?;
     let shader = HostShader {
+        ray_queries: Default::default(),
         stage: HwStage::Cs,
         dxil: lowered.dxil,
         user_data: lowered.user_data,
@@ -152,6 +153,81 @@ fn the_size_of_a_heap_texture_nothing_reads() {
     ];
     for (label, got) in run(&shader, &views) {
         assert_eq!(got[..2], [5, 3], "{label}");
+    }
+}
+
+#[test]
+fn guest_address_from_a_computed_heap_slot() {
+    use super::host::{Dispatch, Host, Root};
+
+    // The first SRV supplies the heap index. Return the descriptor address in
+    // 256-byte units through the UAV. Both inputs can change between dispatches.
+    let program = |shift: u32, mask: u32, extra: &[u32]| {
+        let load = [
+            0xF408_0201, 0xFA00_0000, // s_load_dwordx4 s[8:11], s[2:3], 0
+            0xE030_0000, 0x8002_0400, // buffer_load_dword v4, off, s[8:11], 0
+            0x7E18_0504,              // v_readfirstlane_b32 s12, v4
+            0xBE86_0301,              // s_mov_b32 s6, s1 (resource heap)
+            0xBE87_0380,              // s_mov_b32 s7, 0
+            0x8F0C_800C | shift << 8, // s_lshl_b32 s12, s12, shift
+            0xF408_0203, 0x1800_0000, // s_load_dwordx4 s[8:11], s[6:7], s12
+            0x8709_FF09, mask,        // s_and_b32 s9, s9, mask
+            0x9084_8808,              // s_lshr_b64 s[4:5], s[8:9], 8
+        ];
+        [TABLE, &load, extra, STORE].concat()
+    };
+    // An interior entry, descriptor flags, or additional payload would need
+    // guest descriptor bits that the address table does not contain.
+    assert!(build(&program(4, 0xffff, &[]), (4, 0)).is_err());
+    assert!(build(&program(5, 0x1ffff, &[]), (4, 0)).is_err());
+    assert!(build(&program(5, 0xffff, &[0x8804_0A04]), (4, 0)).is_err()); // s_or_b32 s4, s4, s10
+    // Add one whole-slot offset to the heap base, then use the scalar
+    // load's own offset for a second term. Both must be multiples of 32.
+    let two_offsets = |shift| {
+        let mut words = program(shift, 0xffff, &[]);
+        let base = words.iter().position(|&w| w == 0xBE86_0301).expect("heap-base move");
+        words.splice(base..=base, [
+            0x8F0D_850C, // s_lshl_b32 s13, s12, 5
+            0x8006_0D01, // s_add_u32 s6, s1, s13
+        ]);
+        words
+    };
+    assert!(build(&two_offsets(4), (4, 0)).is_err());
+    let one_term = build(&program(5, 0xffff, &[]), (4, 0)).expect("address read translates");
+    let two_terms = build(&two_offsets(5), (4, 0)).expect("two aligned offsets translate");
+    assert_eq!(one_term.root_srvs, [super::SLOT_VIEW_ADDRESSES]);
+    assert_eq!(two_terms.root_srvs, one_term.root_srvs);
+    let addresses = [0x0000_0123_8910_ab00u64, 0x0000_0034_abcd_ef00, 0x0000_0056_7812_3400];
+    let table: Vec<u32> = [3, addresses[0], addresses[1], addresses[2], 0]
+        .into_iter().flat_map(|v| [v as u32, (v >> 32) as u32]).collect();
+    let _serial = super::valu_tests::ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    for (label, warp) in [("hardware", false), ("WARP", true)] {
+        let Ok(host) = Host::new(warp) else { continue };
+        for (shader, terms) in [(&one_term, 1), (&two_terms, 2)] {
+            let (root, pso) = host.compute_pipeline(shader).expect("create compute pipeline");
+            for index in [0, 1, 2, 3, u32::MAX] {
+                let arg = [index];
+                let views = [
+                    View::Buffer { data: &arg, stride: Stride::Raw },
+                    View::Buffer { data: &arg, stride: Stride::Raw },
+                    View::RawUav(2),
+                ];
+                let dispatch = Dispatch {
+                    roots: vec![
+                        (0, Root::Constants(vec![0; shader.user_data_dwords() as usize])),
+                        (1, Root::View { srv: true, data: table.clone() }),
+                    ],
+                    views: &views,
+                    samplers: &[],
+                    groups: [1, 1, 1],
+                };
+                let result = host.dispatch(&root, &pso, &dispatch).expect("dispatch");
+                let slot = index.wrapping_mul(32 * terms) / 32;
+                let want = addresses.get(slot as usize).copied().unwrap_or(0) >> 8;
+                assert_eq!(result[0][..2], [want as u32, (want >> 32) as u32], "{label} slot {slot}");
+            }
+        }
+        eprintln!("guest view address readback passed on {label}");
     }
 }
 
@@ -266,6 +342,36 @@ fn a_counter_texture_is_set_by_a_store_of_one_channel() {
     assert!(program([0xF020_1108, 0x8002_0300], 0x7E06_0302).is_err()); // v3 = v2
     // A store of two channels says nothing about the view.
     assert!(program([0xF020_1308, 0x0002_0300], 0x7E06_0289).is_err());
+}
+
+/// A word put together from bit fields and stored to all four channels (a
+/// packed texel, as the TAA resolve packs R9G9B9E5 into R32_UINT) reaches a
+/// uint texture bit for bit, also when its bits read as a float NaN: through
+/// a float store such words came out 0 on NVIDIA (2026-11-30).
+#[test]
+fn a_packed_word_is_stored_bit_for_bit() {
+    let words = [
+        0xF40C_0201u32, // s_load_dwordx8 s[8:15], s[2:3], 0
+        0xFA00_0000,
+        0x7E00_0280, // v_mov_b32 v0, 0
+        0x7E02_0280, // v_mov_b32 v1, 0
+        0x7E0C_02FF, // v_mov_b32 v6, 0x7f800000
+        0x7F80_0000,
+        0x3806_0C81, // v_or_b32 v3, 1, v6
+        0x7E08_0303, // v_mov_b32 v4, v3
+        0x7E0A_0303, // v_mov_b32 v5, v3
+        0x7E0C_0303, // v_mov_b32 v6, v3
+        0xF020_1F08, // image_store v[3:6], v[0:1], s[8:15] dmask:0xf 2D
+        0x0002_0300,
+        0xBE84_0380, // s_mov_b32 s4, 0
+        0xBE85_0380, // s_mov_b32 s5, 0
+    ];
+    let shader = build(&[TABLE, &words, STORE].concat(), (8, 0)).expect("translates");
+    let texel = [[0.0; 4]; 1];
+    let views = [View::UintTextureUav(1, 1), View::Texture(1, 1, &texel), View::RawUav(2)];
+    for (label, got) in run(&shader, &views) {
+        assert_eq!(got[0], 0x7F80_0001, "{label}");
+    }
 }
 
 /// A load past the wave's cache (GLC) of a buffer other groups write: its

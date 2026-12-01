@@ -49,6 +49,10 @@ thread_local! {
     /// a hash of each one's bitcode, with its counts (a program may be
     /// emitted in several forms before one is kept).
     static WRITTEN: RefCell<Vec<(usize, u64, Census)>> = const { RefCell::new(Vec::new()) };
+    /// Under tests, the live `dx.op.barrier` modes of each module written on this thread,
+    /// and the integer constants its joins take over back edges.
+    #[cfg(test)]
+    static BARRIERS: RefCell<Vec<(usize, u64, Vec<u32>, Vec<(u32, i64)>)>> = const { RefCell::new(Vec::new()) };
 }
 
 fn fnv(bytes: &[u8]) -> u64 {
@@ -57,8 +61,28 @@ fn fnv(bytes: &[u8]) -> u64 {
     })
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Tests only: whether this thread counts the modules it writes.
+    static COUNTING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Tests only: runs `f` with this thread counting the modules it writes
+/// (see [`take`]), as `VICTORY_SHADER_CENSUS` does for the whole process.
+#[cfg(test)]
+pub(crate) fn counting<R>(f: impl FnOnce() -> R) -> R {
+    let old = COUNTING.replace(true);
+    let r = f();
+    COUNTING.set(old);
+    r
+}
+
 /// Whether modules are counted (`VICTORY_SHADER_CENSUS` set).
 pub fn enabled() -> bool {
+    #[cfg(test)]
+    if COUNTING.get() {
+        return true;
+    }
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("VICTORY_SHADER_CENSUS").is_some())
 }
@@ -78,11 +102,48 @@ pub fn take(dxil: &[u8]) -> Option<Census> {
 /// Counts `m`, whose written form is `bitcode`, and keeps the result for
 /// [`take`].
 pub(crate) fn note(m: &Module, bitcode: &[u8]) {
+    #[cfg(test)]
+    BARRIERS.with(|l| {
+        let mut b = l.borrow_mut();
+        if b.len() >= 32 {
+            b.drain(..16);
+        }
+        b.push((bitcode.len(), fnv(bitcode), m.barrier_modes(), m.back_edge_constants()));
+    });
     if !enabled() {
         return;
     }
     let c = m.census();
     WRITTEN.with(|l| l.borrow_mut().push((bitcode.len(), fnv(bitcode), c)));
+}
+
+/// The integer `mode` arguments of every live `dx.op.barrier` call in the module whose
+/// bitcode `dxil` holds, in reachable block order.
+#[cfg(test)]
+pub(crate) fn barrier_modes(dxil: &[u8]) -> Option<Vec<u32>> {
+    let at = dxil.windows(4).position(|w| w == b"BC\xC0\xDE")?;
+    BARRIERS.with(|l| {
+        l.borrow()
+            .iter()
+            .rev()
+            .find(|(len, hash, ..)| dxil.get(at..at + *len).is_some_and(|b| fnv(b) == *hash))
+            .map(|w| w.2.clone())
+    })
+}
+
+/// The integer constants (width, value) that live joins of the module whose bitcode `dxil`
+/// holds take over a back edge (from a block that a path from the entry reaches through
+/// the join's block).
+#[cfg(test)]
+pub(crate) fn back_edge_constants(dxil: &[u8]) -> Option<Vec<(u32, i64)>> {
+    let at = dxil.windows(4).position(|w| w == b"BC\xC0\xDE")?;
+    BARRIERS.with(|l| {
+        l.borrow()
+            .iter()
+            .rev()
+            .find(|(len, hash, ..)| dxil.get(at..at + *len).is_some_and(|b| fnv(b) == *hash))
+            .map(|w| w.3.clone())
+    })
 }
 
 fn kind(name: &str) -> usize {
@@ -154,7 +215,7 @@ impl Module {
                     Op::Extract(..) => k("extract"),
                     Op::Phi(_) => k("phi"),
                     Op::Gep(..) => k("gep"),
-                    Op::Load(_) => k("lds_load"),
+                    Op::Load(_) | Op::VolatileLoad(_) => k("lds_load"),
                     Op::Store(..) => k("lds_store"),
                     Op::AtomicRmw(..) | Op::CmpXchg(..) => k("atomic"),
                     Op::Call(f, _) => call_kind[*f as usize],
@@ -170,5 +231,93 @@ impl Module {
             }
         }
         c
+    }
+
+    #[cfg(test)]
+    fn barrier_modes(&self) -> Vec<u32> {
+        let mut seen = vec![false; self.blocks.len()];
+        let mut stack = vec![0usize];
+        if !self.blocks.is_empty() {
+            seen[0] = true;
+        }
+        while let Some(b) = stack.pop() {
+            for &s in super::successors(self.blocks[b].term).iter() {
+                if !seen[s] {
+                    seen[s] = true;
+                    stack.push(s);
+                }
+            }
+        }
+        let mut modes = Vec::new();
+        for (b, blk) in self.blocks.iter().enumerate() {
+            if !seen[b] {
+                continue;
+            }
+            for &i in &blk.body {
+                if let Op::Call(f, args) = &self.insts[i as usize].op
+                    && self.funcs[*f as usize].name == "dx.op.barrier"
+                    && let Some(&V::Const(c)) = args.get(1)
+                    && let super::Const::Int(mode) = self.consts[c as usize].1
+                {
+                    modes.push(mode as u32);
+                }
+            }
+        }
+        modes
+    }
+
+    #[cfg(test)]
+    fn back_edge_constants(&self) -> Vec<(u32, i64)> {
+        let n = self.blocks.len();
+        if n == 0 {
+            return Vec::new();
+        }
+        let mut back = std::collections::HashSet::new();
+        let mut on_path = vec![false; n];
+        let mut seen = vec![false; n];
+        let mut stack = vec![(0usize, 0usize)];
+        seen[0] = true;
+        on_path[0] = true;
+        while let Some(&(b, k)) = stack.last() {
+            let succs = super::successors(self.blocks[b].term);
+            let Some(&s) = succs.get(k) else {
+                on_path[b] = false;
+                stack.pop();
+                continue;
+            };
+            stack.last_mut().expect("a block").1 += 1;
+            if on_path[s] {
+                back.insert((b, s));
+            } else if !seen[s] {
+                seen[s] = true;
+                on_path[s] = true;
+                stack.push((s, 0));
+            }
+        }
+        let live = self.live();
+        let mut found = Vec::new();
+        for (b, blk) in self.blocks.iter().enumerate() {
+            for &i in blk.phis.iter().filter(|&&i| seen[b] && live[i as usize]) {
+                let Op::Phi(incoming) = &self.insts[i as usize].op else { continue };
+                for &(v, from) in incoming {
+                    if let (true, V::Const(c), Some(x)) = (back.contains(&(from, b)), v, self.int_value(v))
+                        && let super::TypeDef::Int(bits) = self.types[self.consts[c as usize].0.0 as usize]
+                    {
+                        found.push((bits, x));
+                    }
+                }
+            }
+        }
+        found
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Module;
+
+    #[test]
+    fn an_empty_module_takes_no_constants_over_back_edges() {
+        assert!(Module::default().back_edge_constants().is_empty());
     }
 }

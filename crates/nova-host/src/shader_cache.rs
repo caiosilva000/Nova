@@ -288,5 +288,8 @@ fn decode(bytes: &[u8]) -> Option<HostShader> {
         root_srvs,
         root_uavs,
         root_indexed_views,
+        // VIctory-NVIDIA 5fabb46e's translator reports its hardware ray queries here (empty without `hw_rt`, which
+        // Nova does not turn on); not cached.
+        ray_queries: Default::default(),
     })
 }

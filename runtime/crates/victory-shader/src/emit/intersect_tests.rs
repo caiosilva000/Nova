@@ -10,9 +10,9 @@
 //! descriptor of numbers over title memory with the structure's address in
 //! the node pointer or in the descriptor. These tests have no host that
 //! keeps copies of title memory and their directory, so for the second
-//! they put a stand-in under the node reader
-//! (`lower::intersect::TEST_MEMORY`); without it the same program reads
-//! through the directory, which is only checked to lower and validate.
+//! they put a stand-in under the node reader for the scene tests
+//! (`lower::intersect::TEST_MEMORY`). A separate test supplies the real
+//! directory and checks which pages the shader asks the host to fetch.
 
 use super::host::{Dispatch, Host, Root, Stride, View};
 use super::lower::intersect::TEST_MEMORY;
@@ -37,7 +37,7 @@ const BEFORE: [u32; 4] = [1, 2, 3, 4];
 
 /// How the program names the nodes' memory.
 #[derive(Clone, Copy, PartialEq)]
-enum Descriptor {
+pub(super) enum Descriptor {
     /// The buffer's descriptor from the table.
     Table,
     /// Numbers, as the title builds it: dwords 0 and 1 (the base address
@@ -48,12 +48,12 @@ enum Descriptor {
 
 /// The descriptor the title builds for the 64-bit form: the whole address
 /// space, sorted boxes, barycentrics returned.
-const WHOLE: Descriptor = Descriptor::Numbers(0, bvh::BOX_SORT);
+pub(super) const WHOLE: Descriptor = Descriptor::Numbers(0, bvh::BOX_SORT);
 
 /// The program: per thread, the record's twelve operand dwords in v1-v12,
 /// the instruction's result in v13-v16 (under a lane mask of the threads
 /// whose record says so), stored to the UAV at 16 bytes a thread.
-fn program(wide: bool, descriptor: Descriptor) -> Vec<u32> {
+pub(super) fn program(wide: bool, descriptor: Descriptor) -> Vec<u32> {
     let mut w = vec![
         0xBE85_0380, // s_mov_b32 s5, 0
         0xF408_0202,
@@ -115,7 +115,7 @@ fn program(wide: bool, descriptor: Descriptor) -> Vec<u32> {
     w
 }
 
-fn native(words: &[u32]) -> NativeProgram {
+pub(super) fn native(words: &[u32]) -> NativeProgram {
     let table = |kind, at| UsedResource {
         kind,
         root: RootType::Table,
@@ -185,6 +185,7 @@ pub(super) fn build_compute_shader(
         mesh_stride: 0,
     })?;
     let shader = HostShader {
+        ray_queries: Default::default(),
         stage: HwStage::Cs,
         dxil: lowered.dxil,
         user_data: lowered.user_data,
@@ -671,6 +672,241 @@ fn a_descriptor_of_numbers_is_title_memory_read_through_the_directory() {
 }
 
 #[test]
+fn only_active_nodes_with_bounds_or_vertices_report_missing_pages() {
+    let _one = super::valu_tests::ONE_AT_A_TIME
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    // One unmapped page per lane so false faults cannot hide behind real ones.
+    let first_page = 16u32;
+    let cases = [(4, true), (0, true), (6, true), (7, true), (4, false)];
+    let mut data = vec![0; (NODES / 4) as usize];
+    for (lane, (kind, active)) in cases.into_iter().enumerate() {
+        let page = first_page + lane as u32;
+        let record = &mut data[lane * (RECORD / 4) as usize..];
+        record[0] = (page << 13) | kind;
+        record[2] = 100.0f32.to_bits();
+        record[6] = 1.0f32.to_bits();
+        record[9] = 1.0f32.to_bits();
+        record[10] = f32::INFINITY.to_bits();
+        record[11] = f32::INFINITY.to_bits();
+        record[12] = u32::from(active);
+    }
+    let directory = vec![0; 2 * (first_page as usize + cases.len())];
+    let faults = [first_page, first_page + 1].map(|page| {
+        let slot = (page % (super::MEMORY_FAULTS - 1) + 1) as usize;
+        (slot, page)
+    });
+
+    for (label, warp) in [("hardware", false), ("WARP", true)] {
+        let Ok(host) = Host::new(warp) else {
+            eprintln!("no SM 6.6 {label} device; skipped");
+            continue;
+        };
+        for wide in [false, true] {
+            let (shader, _) = build(wide, WHOLE).expect("lowers through the directory");
+            let (root, pso) = host.compute_pipeline(&shader).expect("compute pipeline");
+            let mut constants = vec![0; shader.user_data_dwords() as usize];
+            for u in &shader.user_data {
+                if u.root == RootType::Other(super::USER_MEMORY_BASE) {
+                    constants[u.index as usize] = 2;
+                }
+            }
+            let out = host
+                .dispatch(&root, &pso, &Dispatch {
+                    roots: vec![
+                        (0, Root::Constants(constants)),
+                        (1, Root::Uav(vec![0; super::MEMORY_FAULTS as usize])),
+                        (2, Root::View { srv: true, data: directory.clone() }),
+                    ],
+                    views: &[
+                        View::Buffer { data: &data, stride: Stride::Raw },
+                        View::RawUav(4 * THREADS),
+                        View::Buffer { data: &[0; 32], stride: Stride::Raw },
+                    ],
+                    samplers: &[],
+                    groups: [1, 1, 1],
+                })
+                .expect("dispatch with unmapped pages");
+            let results = [
+                [bvh::NONE; 4],
+                bvh::MISS.map(f32::to_bits),
+                [u32::MAX; 4],
+                [u32::MAX; 4],
+                BEFORE,
+            ];
+            for (lane, want) in results.iter().enumerate() {
+                assert_eq!(&out[0][4 * lane..4 * lane + 4], want, "{label} wide={wide} lane={lane}");
+            }
+            let reported: Vec<_> = out[1].iter().copied().enumerate()
+                .filter(|&(_, page)| page != 0)
+                .collect();
+            assert_eq!(reported, faults, "{label} wide={wide} reported pages by slot");
+            eprintln!("{label} wide={wide}: only pages {first_page} and {} reported", first_page + 1);
+        }
+    }
+}
+
+/// Pure env policy check for `VICTORY_BVH_NO_HIT` / `VICTORY_BVH_BUILDER`.
+#[test]
+fn bvh_no_hit_policy_is_opt_in_and_blocked_when_builder_is_on() {
+    use std::ffi::OsStr;
+    let s = OsStr::new;
+    assert!(!super::bvh_no_hit_for(None, None));
+    assert!(!super::bvh_no_hit_for(None, Some(s("0"))));
+    assert!(!super::bvh_no_hit_for(Some(s("0")), None));
+    assert!(!super::bvh_no_hit_for(Some(s("0")), Some(s("0"))));
+    assert!(super::bvh_no_hit_for(Some(s("1")), None));
+    assert!(super::bvh_no_hit_for(Some(s("1")), Some(s("0"))));
+    assert!(!super::bvh_no_hit_for(None, Some(s("1"))));
+    assert!(!super::bvh_no_hit_for(Some(s("1")), Some(s("1"))));
+    assert!(!super::bvh_no_hit_for(Some(s("0")), Some(s("1"))));
+}
+
+/// Shadow-ray programs are told by name: the shadow programs, not the other
+/// tracers (reflections, probes, the collision rays).
+#[test]
+fn shadow_ray_programs_are_told_by_name() {
+    use super::lower::intersect::occlusion_program;
+    assert!(occlusion_program(b"..CS_RaytraceShadows_Mixed_22f3acbc_Wrapped.."));
+    assert!(!occlusion_program(b"..CS_RaytraceVBuffer_0a1b2c3d_Wrapped.."));
+    assert!(!occlusion_program(b"..CS_ScreenProbes_TraceRays_BVH.."));
+    assert!(!occlusion_program(b"..CS_CollisionRaytraced.."));
+    assert!(!occlusion_program(b"..CS_RayMiss_de6b91a6_Wrapped.."));
+}
+
+/// With `VICTORY_BVH_NO_HIT=1` a node test lowers and validates with zero
+/// `SLOT_MEMORY` loads and zero `SLOT_FAULTS` writes, and executes cleanly on
+/// D3D12 hardware and WARP without binding any memory directory.
+#[test]
+fn a_node_test_that_answers_no_hit_reads_nothing_on_hardware_and_warp() {
+    let _one = super::valu_tests::ONE_AT_A_TIME
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let mut ran_devices = 0;
+    for wide in [true, false] {
+        struct Reset;
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                super::lower::intersect::TEST_NO_HIT.set(false);
+            }
+        }
+        let _reset = Reset;
+        super::lower::intersect::TEST_NO_HIT.set(true);
+        let (shader, _) = build(wide, WHOLE).expect("lowers with no_hit");
+        let (table_shader, _) = build(wide, Descriptor::Table).expect("table lowers with no_hit");
+        drop(_reset);
+
+        assert!(
+            !shader.root_srvs.contains(&super::SLOT_MEMORY),
+            "wide={wide}: no_hit must emit zero SLOT_MEMORY loads"
+        );
+        assert!(
+            !shader.root_uavs.contains(&super::SLOT_FAULTS),
+            "wide={wide}: no_hit must emit zero SLOT_FAULTS writes"
+        );
+        assert!(
+            !table_shader.root_srvs.contains(&super::SLOT_MEMORY),
+            "wide={wide}: table no_hit must emit zero SLOT_MEMORY loads"
+        );
+        let (full, _) = build(wide, WHOLE).expect("lowers through the directory");
+        assert!(full.root_srvs.contains(&super::SLOT_MEMORY));
+        assert!(full.root_uavs.contains(&super::SLOT_FAULTS));
+
+        let mut data = vec![0u32; (THREADS * RECORD / 4) as usize];
+        for t in 0..THREADS as usize {
+            let base = t * (RECORD / 4) as usize;
+            let active = t < 16;
+            let kind = (t % 8) as u32;
+            let ptr_lo = ((t as u32 + 1) << 6) | kind;
+            let ptr_hi = if wide { 0x12u32 } else { 0 };
+            data[base] = ptr_lo;
+            data[base + 1] = ptr_hi;
+            data[base + 2] = 100.0f32.to_bits();
+            data[base + 6] = 1.0f32.to_bits();
+            data[base + 9] = 1.0f32.to_bits();
+            data[base + 12] = u32::from(active);
+        }
+
+        let miss = bvh::MISS.map(f32::to_bits);
+        let none = [bvh::NONE; 4];
+
+        for (label, warp) in [("hardware", false), ("warp", true)] {
+            let Ok(host) = Host::new(warp) else {
+                eprintln!("no SM 6.6 {label} device; skipped");
+                continue;
+            };
+            let (root, pso) = host
+                .compute_pipeline(&shader)
+                .unwrap_or_else(|e| panic!("{label} wide={wide}: compute_pipeline failed: {e}"));
+            let out = host
+                .dispatch(
+                    &root,
+                    &pso,
+                    &Dispatch {
+                        roots: vec![(0, Root::Constants(vec![0; 5]))],
+                        views: &[
+                            View::Buffer {
+                                data: &data,
+                                stride: Stride::Raw,
+                            },
+                            View::RawUav(4 * THREADS),
+                        ],
+                        samplers: &[],
+                        groups: [1, 1, 1],
+                    },
+                )
+                .unwrap_or_else(|e| panic!("{label} wide={wide}: dispatch failed: {e}"));
+
+            for t in 0..THREADS as usize {
+                let got = &out[0][4 * t..4 * t + 4];
+                let want = if t >= 16 {
+                    BEFORE
+                } else if matches!(t % 8, 4 | 5) {
+                    none
+                } else {
+                    miss
+                };
+                assert_eq!(
+                    got, want,
+                    "{label} wide={wide} thread {t} (kind={}): got {got:x?} want {want:x?}",
+                    t % 8
+                );
+            }
+            ran_devices += 1;
+        }
+    }
+    assert!(ran_devices > 0, "no SM 6.6 device available");
+}
+
+/// With `VICTORY_BVH_MISS=1` (the launcher's default) a node test misses
+/// without a look in the directory of title memory: no `SLOT_MEMORY` load
+/// and no `SLOT_FAULTS` note, so the host maps and sends up no page for a
+/// node no branch reads.
+#[test]
+fn a_node_test_that_misses_every_node_asks_nothing_of_title_memory() {
+    let _one = super::valu_tests::ONE_AT_A_TIME
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    for wide in [true, false] {
+        struct Reset;
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                super::lower::intersect::TEST_MISS.set(false);
+            }
+        }
+        let reset = Reset;
+        super::lower::intersect::TEST_MISS.set(true);
+        let (shader, _) = build(wide, WHOLE).expect("lowers with every node missed");
+        let (table_shader, _) = build(wide, Descriptor::Table).expect("table lowers with every node missed");
+        drop(reset);
+        for (form, s) in [("memory", &shader), ("table", &table_shader)] {
+            assert!(!s.root_srvs.contains(&super::SLOT_MEMORY), "wide={wide} {form}: a directory load");
+            assert!(!s.root_uavs.contains(&super::SLOT_FAULTS), "wide={wide} {form}: a fault note");
+        }
+    }
+}
+
+#[test]
 fn a_structure_that_returns_triangle_ids_is_refused_by_name() {
     // Triangle return mode 0 (bit 24 of dword 3 clear): the last two
     // result dwords would be a triangle id and a hit status.
@@ -698,5 +934,221 @@ fn a_structure_that_returns_triangle_ids_is_refused_by_name() {
             assert_eq!(what, "a ray-tracing structure that returns triangle ids");
         }
         other => panic!("{:?}", other.map(|_| ())),
+    }
+}
+
+/// Multi-wave compute programs that write title memory only through `Fields::Flat`
+/// (`global_store_dword` / `global_atomic_add`) and synchronize across waves of the CTA with
+/// `s_barrier`: `dx.op.barrier` must include `UAV_FENCE_GLOBAL` (bit 2, mode 11), validate with
+/// `dxil.dll`, and make cross-wave global stores and atomics visible after `s_barrier` on both
+/// hardware and WARP.
+#[test]
+fn flat_global_stores_and_atomics_fence_uavs_at_group_barriers_across_waves() {
+    let build_flat_cs = |words: &[u32]| -> HostShader {
+        let mut code_words = words.to_vec();
+        code_words.push(0xBF81_0000); // s_endpgm
+        let native = NativeProgram {
+            stage: HwStage::Cs,
+            wave64: false,
+            vgprs: 16,
+            layout: vec![RootParam {
+                root: RootType::Constants,
+                table_offset_dwords: 0,
+                sgprs: 2,
+                base_register: 0,
+                user_data: 0,
+                slot: 0,
+            }],
+            used: Vec::new(),
+            io: StageIo::Cs(ComputeIo {
+                rsrc2: 2 << 1, // s0, s1: 64-bit base address
+                threads: [128, 1, 1],
+            }),
+            code: code_words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+        };
+        let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
+        let st = structure::structure(&p).expect("structure");
+        let res = resource::track(&p, &native.layout, native.stage, Some(&st)).expect("tracked");
+        let io = io::raise(&p, &native).expect("io::raise");
+        let lowered = lower::lower(&lower::Parts {
+            native: &native,
+            p: &p,
+            st: &st,
+            io: &io,
+            res: &res,
+            inputs: Vec::new(),
+            outputs: Vec::new(),
+            prims: Vec::new(),
+            mesh_stride: 0,
+        })
+        .expect("lower");
+        HostShader {
+            ray_queries: Default::default(),
+            stage: HwStage::Cs,
+            dxil: lowered.dxil,
+            user_data: lowered.user_data,
+            samplers: lowered.samplers,
+            static_samplers: Vec::new(),
+            root_cbvs: lowered.root_cbvs,
+            root_srvs: lowered.root_srvs,
+            root_uavs: lowered.root_uavs,
+            root_indexed_views: res.root_indexed_views,
+        }
+    };
+
+    // Control 1: `global_load_dword` + `s_barrier` alone has no UAV write -> mode 9 (`1 | 8`).
+    let load_only = build_flat_cs(&[
+        0x7E04_0200, // v_mov_b32 v2, s0
+        0x7E06_0201, // v_mov_b32 v3, s1
+        0xDC30_8000,
+        0x047D_0002, // global_load_dword v4, v[2:3], off
+        0xBF8A_0000, // s_barrier
+    ]);
+    assert_eq!(
+        super::bitcode::census::barrier_modes(&load_only.dxil),
+        Some(vec![9])
+    );
+
+    // Control 2: `global_store_dword` alone + `s_barrier` -> mode 11 (`1 | 2 | 8`).
+    let store_only = build_flat_cs(&[
+        0x7E04_0200, // v_mov_b32 v2, s0
+        0x7E06_0201, // v_mov_b32 v3, s1
+        0xDC70_8000,
+        0x007D_0002, // global_store_dword v[2:3], v0, off
+        0xBF8A_0000, // s_barrier
+    ]);
+    assert_eq!(
+        super::bitcode::census::barrier_modes(&store_only.dxil),
+        Some(vec![11])
+    );
+
+    // Control 3: `global_atomic_add` alone + `s_barrier` -> mode 11 (`1 | 2 | 8`).
+    let atomic_only = build_flat_cs(&[
+        0x7E04_0200, // v_mov_b32 v2, s0
+        0x7E06_0201, // v_mov_b32 v3, s1
+        0x7E08_0281, // v_mov_b32 v4, 1
+        0xDCC8_8000,
+        0x007D_0402, // global_atomic_add v[2:3], v4, off
+        0xBF8A_0000, // s_barrier
+    ]);
+    assert_eq!(
+        super::bitcode::census::barrier_modes(&atomic_only.dxil),
+        Some(vec![11])
+    );
+
+    // End-to-end 128-thread (4 Wave32 waves) cross-wave global_store_dword + global_atomic_add
+    // -> s_barrier -> cross-wave global_load_dword -> global_store_dword.
+    let cross_wave = build_flat_cs(&[
+        0x3402_0082, // v_lshlrev_b32 v1, 2, v0: 4 * t
+        0x4A04_0200, // v_add_nc_u32 v2, s0, v1
+        0x7E06_0201, // v_mov_b32 v3, s1
+        0x4A08_0283, // v_add_nc_u32 v4, 3, v1
+        0x4A08_08FF,
+        0xA500_0000, // v_add_nc_u32 v4, 0xA500_0000, v4
+        0xDC70_8000,
+        0x007D_0402, // global_store_dword v[2:3], v4, off (slot t)
+        0x7E0A_02FF,
+        512,         // v_mov_b32 v5, 512
+        0x4A0A_0A00, // v_add_nc_u32 v5, s0, v5
+        0x7E0C_0201, // v_mov_b32 v6, s1
+        0x7E0E_0281, // v_mov_b32 v7, 1
+        0xDCC8_8000,
+        0x007D_0705, // global_atomic_add v[5:6], v7, off (slot 128)
+        0xBF8C_0070, // s_waitcnt vmcnt(0) lgkmcnt(0)
+        0xBF8A_0000, // s_barrier
+        0x3A10_00FF,
+        127,         // v_xor_b32 v8, 127, v0: partner lane in wave 3 - (t / 32)
+        0x3410_1082, // v_lshlrev_b32 v8, 2, v8
+        0x4A10_1000, // v_add_nc_u32 v8, s0, v8
+        0x7E12_0201, // v_mov_b32 v9, s1
+        0xDC30_8000,
+        0x0A7D_0008, // global_load_dword v10, v[8:9], off
+        0xDC30_8000,
+        0x0B7D_0005, // global_load_dword v11, v[5:6], off
+        0xBF8C_0F70, // s_waitcnt vmcnt(0)
+        0x4A14_170A, // v_add_nc_u32 v10, v10, v11
+        0x7E18_02FF,
+        1024,        // v_mov_b32 v12, 1024
+        0x4A18_030C, // v_add_nc_u32 v12, v12, v1
+        0x4A18_1800, // v_add_nc_u32 v12, s0, v12
+        0x7E1A_0201, // v_mov_b32 v13, s1
+        0xDC70_8000,
+        0x007D_0A0C, // global_store_dword v[12:13], v10, off (slot 256 + t)
+    ]);
+    assert_eq!(
+        super::bitcode::census::barrier_modes(&cross_wave.dxil),
+        Some(vec![11])
+    );
+    if let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
+        for s in [&load_only, &store_only, &atomic_only, &cross_wave] {
+            let mut copy = s.dxil.clone();
+            v.validate(&mut copy).expect("DXIL validation failed");
+        }
+    }
+
+    // Map title page 0x10 (64 KiB at 0x10_0000) to copy 1 in the descriptor heap (view index 1,
+    // after the null sink at view index 0). Root parameters: 0 constants, 1 u253 (SLOT_FAULTS,
+    // never reached since page 0x10 has copy 1), 2 t254 (SLOT_MEMORY directory).
+    let base = 0x0010_0000u64;
+    let page = (base >> 16) as usize;
+    let mut directory = vec![0u32; 2 * (page + 2)];
+    directory[2 * page] = 1;
+    directory[2 * page + 1] = 0;
+
+    let mut ud = vec![0u32; cross_wave.user_data_dwords().max(1) as usize];
+    for u in &cross_wave.user_data {
+        match (u.root, u.slot, u.dword) {
+            (RootType::Constants, 0, 0) => ud[u.index as usize] = base as u32,
+            (RootType::Constants, 0, 1) => ud[u.index as usize] = (base >> 32) as u32,
+            (RootType::Other(super::USER_MEMORY_BASE), _, _) => ud[u.index as usize] = 0,
+            _ => {}
+        }
+    }
+
+    let _one = super::valu_tests::ONE_AT_A_TIME
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let mut ran = 0;
+    for (label, warp) in [("hardware", false), ("warp", true)] {
+        let Ok(host) = Host::new(warp) else {
+            eprintln!("no SM 6.6 {label} device; skipped");
+            continue;
+        };
+        let (root, pso) = host
+            .compute_pipeline(&cross_wave)
+            .unwrap_or_else(|e| panic!("{label}: compute_pipeline failed: {e}"));
+        let out = host
+            .dispatch(
+                &root,
+                &pso,
+                &Dispatch {
+                    roots: vec![
+                        (0, Root::Constants(ud.clone())),
+                        (2, Root::View { srv: true, data: directory.clone() }),
+                    ],
+                    views: &[View::RawUav(1), View::RawUav(512)],
+                    samplers: &[],
+                    groups: [1, 1, 1],
+                },
+            )
+            .unwrap_or_else(|e| panic!("{label}: dispatch failed: {e}"));
+        let mem = &out[1];
+        assert_eq!(mem[128], 128, "{label}: atomic counter across 4 waves");
+        for t in 0..128usize {
+            let partner = t ^ 127;
+            let want = (0xA500_0000u32 + 4 * partner as u32 + 3).wrapping_add(128);
+            assert_eq!(mem[256 + t], want, "{label}: thread {t} reading partner {partner}");
+        }
+        eprintln!("ran flat global_store/atomic + s_barrier cross-wave test on {label}");
+        ran += 1;
+    }
+    // The case ran on whatever answered: hardware and WARP both, or the one
+    // this machine has (the runner's WARP runs it; the hardware half skips).
+    if ran == 0 {
+        eprintln!("no SM 6.6 hardware device; skipped");
+        return;
+    }
+    if ran == 1 {
+        eprintln!("one SM 6.6 device ran the case; the other was not available");
     }
 }
