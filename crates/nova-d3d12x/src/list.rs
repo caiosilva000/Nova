@@ -657,6 +657,16 @@ extern "system" fn execute_indirect(this: This, signature: This, max: u32, argum
         _ => count(7),
     }
 }
+/// Pipeline syncs at the top and bottom of the pipe `(flags, control, address, size)`: the console's wait for earlier
+/// work and its cache flushes. The host orders nothing between dispatches by itself, so what earlier shaders wrote is
+/// waited for here as at the title's barriers: a UAV barrier on every unordered access, as VIctory-NVIDIA's list.rs
+/// `sync` does. Ignored before, compute passes the title separates only with these overlapped on the host.
+extern "system" fn sync(this: This, _flags: u32, _control: u32, _address: u64, _size: u64) {
+    SYNCS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    record(this, Command::Barrier);
+}
+/// Pipeline syncs recorded as barriers.
+pub static SYNCS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 /// ResolveQueryData(heap, type, first, count, buffer, offset): each query's result written into the buffer once the
 /// list has run, as VIctory-NVIDIA's list.rs `resolve_queries` does without VICTORY_QUERIES: occlusion visible
 /// (1 << 20), binary occlusion 1, timestamps the GPU clock, pipeline statistics (88 bytes) and other types (16 bytes)
@@ -780,8 +790,8 @@ const METHODS: [(usize, *const ()); 68] = [
     (99, ignored as *const ()),           // 0x318 driver hint
     (124, ignored as *const ()),          // 0x3e0 shading rate
     (127, dispatch_mesh as *const ()),    // 0x3f8 DispatchMesh
-    (129, ignored as *const ()),          // 0x408 sync, top of pipe
-    (130, ignored as *const ()),          // 0x410 sync, bottom of pipe
+    (129, sync as *const ()),             // 0x408 sync, top of pipe
+    (130, sync as *const ()),             // 0x410 sync, bottom of pipe
 ];
 /// The list's own methods at the end (ResetX), outside [`METHODS`] for readability.
 const RESET_X: (usize, *const ()) = (137, reset_x as *const ()); // 0x448 (older)
