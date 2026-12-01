@@ -657,6 +657,44 @@ extern "system" fn execute_indirect(this: This, signature: This, max: u32, argum
         _ => count(7),
     }
 }
+/// ResolveQueryData(heap, type, first, count, buffer, offset): each query's result written into the buffer once the
+/// list has run, as VIctory-NVIDIA's list.rs `resolve_queries` does without VICTORY_QUERIES: occlusion visible
+/// (1 << 20), binary occlusion 1, timestamps the GPU clock, pipeline statistics (88 bytes) and other types (16 bytes)
+/// zero. Before this the slot was ignored and the title read whatever its buffer held.
+extern "system" fn resolve_queries(this: This, _heap: This, kind: u32, _first: u32, count: u32, buffer: This, offset: u64) {
+    const OCCLUSION: u32 = 0;
+    const BINARY: u32 = 1;
+    const TIMESTAMP: u32 = 2;
+    const PIPELINE_STATISTICS: u32 = 3;
+    let Some((data, size)) = buffer_at(buffer) else {
+        return;
+    };
+    // (first piece's value, its kind of write, bytes per query)
+    let (value, what, bytes) = match kind {
+        OCCLUSION => (1 << 20, 0, 8),
+        BINARY => (1, 0, 8),
+        TIMESTAMP => (0, 1, 8),
+        PIPELINE_STATISTICS => (0, 0, 88),
+        _ => (0, 0, 16),
+    };
+    let Some(end) = offset.checked_add(u64::from(count) * bytes) else {
+        return;
+    };
+    if end > size {
+        return;
+    }
+    QUERIES_RESOLVED.fetch_add(u64::from(count), std::sync::atomic::Ordering::Relaxed);
+    for i in 0..u64::from(count) {
+        // Wider results are written as 8-byte pieces.
+        for piece in 0..bytes / 8 {
+            let at = data + offset + i * bytes + piece * 8;
+            let (value, what) = if piece == 0 { (value, what) } else { (0, 0) };
+            defer(this, Deferred::Write { at, value, bytes: 8, what });
+        }
+    }
+}
+/// Queries resolved (ResolveQueryData).
+pub static QUERIES_RESOLVED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 /// State the nova does not need (markers, queries, sync points, shading rate, depth order, driver hints).
 extern "system" fn ignored(_: This) -> u64 {
     0
@@ -698,7 +736,7 @@ const METHODS: [(usize, *const ()); 68] = [
     (27, ignored as *const ()),           // 0xd8 ExecuteBundle
     (28, ignored as *const ()),           // 0xe0 BeginQuery
     (29, ignored as *const ()),           // 0xe8 EndQuery
-    (30, ignored as *const ()),           // 0xf0 ResolveQueryData
+    (30, resolve_queries as *const ()),   // 0xf0 ResolveQueryData
     (31, ignored as *const ()),           // 0xf8 SetPredication
     (32, heaps as *const ()),             // 0x100
     (33, compute_root as *const ()),      // 0x108
