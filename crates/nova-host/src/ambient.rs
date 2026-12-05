@@ -66,11 +66,31 @@ fn is_miss(bytes: &[u8]) -> bool {
     })
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, PartialEq, Debug)]
 enum Mode {
     Off,
     Estimate(f32),
     Constant(f32),
+}
+
+fn default_mode(hwrt: bool) -> Mode {
+    if hwrt { Mode::Off } else { Mode::Estimate(0.8) }
+}
+
+fn default_air_mult(hwrt: bool) -> f32 {
+    if hwrt { 1.2 } else { 1.0 }
+}
+
+fn default_reflect_mult(hwrt: bool) -> f32 {
+    if hwrt { 1.5 } else { 3.0 }
+}
+
+fn default_specular(hwrt: bool) -> Option<Specular> {
+    if hwrt {
+        None
+    } else {
+        Some(Specular { share: 0.8, sky: 0.1 })
+    }
 }
 
 fn mode() -> Mode {
@@ -79,6 +99,8 @@ fn mode() -> Mode {
         if std::env::var_os("NOVA_BVH_BUILDER").is_some_and(|v| v == "1") {
             return Mode::Off;
         }
+        let hwrt = crate::hwrt::requested();
+        let def = default_mode(hwrt);
         let m = match std::env::var("NOVA_AMBIENT") {
             Ok(s) => {
                 let s = s.trim().to_lowercase();
@@ -88,17 +110,17 @@ fn mode() -> Mode {
                     rest.parse::<f32>()
                         .ok()
                         .filter(|v| v.is_finite() && *v > 0.0)
-                        .map_or(Mode::Estimate(0.8), Mode::Constant)
+                        .map_or(def, Mode::Constant)
                 } else {
                     s.parse::<f32>()
                         .ok()
                         .filter(|v| v.is_finite() && *v > 0.0)
-                        .map_or(Mode::Estimate(0.8), Mode::Estimate)
+                        .map_or(def, Mode::Estimate)
                 }
             }
-            Err(_) => Mode::Estimate(0.8),
+            Err(_) => def,
         };
-        tracing::warn!(target: "nova", mode = ?m, "nova ambient: NOVA_AMBIENT");
+        tracing::warn!(target: "nova", mode = ?m, hwrt, "nova ambient: NOVA_AMBIENT");
         m
     })
 }
@@ -111,46 +133,48 @@ pub fn level() -> f32 {
     }
 }
 
-/// Air volume luminance cap multiplier (`NOVA_AMBIENT_AIR`, default `1.0`, `0` = off).
+/// Air volume luminance cap multiplier (`NOVA_AMBIENT_AIR`, default `1.0` or `1.5` with HWRT, `0` = off).
 pub fn air_mult() -> f32 {
     static MULT: OnceLock<f32> = OnceLock::new();
     *MULT.get_or_init(|| {
         if level() <= 0.0 {
             return 0.0;
         }
+        let def = default_air_mult(crate::hwrt::requested());
         let v = match std::env::var("NOVA_AMBIENT_AIR") {
             Ok(s) => {
                 let s = s.trim().to_lowercase();
                 if s == "0" || s == "off" || s == "false" {
                     0.0
                 } else {
-                    s.parse::<f32>().ok().filter(|v| v.is_finite() && *v >= 0.0).unwrap_or(1.0)
+                    s.parse::<f32>().ok().filter(|v| v.is_finite() && *v >= 0.0).unwrap_or(def)
                 }
             }
-            Err(_) => 1.0,
+            Err(_) => def,
         };
         tracing::warn!(target: "nova", air_mult = v, "nova ambient: NOVA_AMBIENT_AIR");
         v
     })
 }
 
-/// Reflection ray-miss luminance cap multiplier (`NOVA_AMBIENT_REFLECT`, default `3.0`, `0` = off).
+/// Reflection ray-miss luminance cap multiplier (`NOVA_AMBIENT_REFLECT`, default `3.0` or `0.7` with HWRT, `0` = off).
 pub fn reflect_mult() -> f32 {
     static MULT: OnceLock<f32> = OnceLock::new();
     *MULT.get_or_init(|| {
         if level() <= 0.0 {
             return 0.0;
         }
+        let def = default_reflect_mult(crate::hwrt::requested());
         let v = match std::env::var("NOVA_AMBIENT_REFLECT") {
             Ok(s) => {
                 let s = s.trim().to_lowercase();
                 if s == "0" || s == "off" || s == "false" {
                     0.0
                 } else {
-                    s.parse::<f32>().ok().filter(|v| v.is_finite() && *v >= 0.0).unwrap_or(3.0)
+                    s.parse::<f32>().ok().filter(|v| v.is_finite() && *v >= 0.0).unwrap_or(def)
                 }
             }
-            Err(_) => 3.0,
+            Err(_) => def,
         };
         tracing::warn!(target: "nova", reflect_mult = v, "nova ambient: NOVA_AMBIENT_REFLECT");
         v
@@ -179,7 +203,7 @@ fn parse_specular(raw: &str) -> Option<Specular> {
     Some(Specular { share, sky })
 }
 
-/// Directional specular reflection stand-in (`NOVA_AMBIENT_SPECULAR=<share>[,<sky>]`, default `0.8,0.1`, `0` = off).
+/// Directional specular reflection stand-in (`NOVA_AMBIENT_SPECULAR=<share>[,<sky>]`, default `0.8,0.1` or off with HWRT, `0` = off).
 fn specular() -> Option<Specular> {
     static SPEC: OnceLock<Option<Specular>> = OnceLock::new();
     *SPEC.get_or_init(|| {
@@ -188,7 +212,7 @@ fn specular() -> Option<Specular> {
         }
         let s = match std::env::var("NOVA_AMBIENT_SPECULAR") {
             Ok(raw) => parse_specular(&raw),
-            Err(_) => Some(Specular { share: 0.8, sky: 0.1 }),
+            Err(_) => default_specular(crate::hwrt::requested()),
         };
         tracing::warn!(target: "nova", specular = ?s, "nova ambient: NOVA_AMBIENT_SPECULAR");
         s
@@ -243,24 +267,23 @@ fn hold() -> f32 {
     })
 }
 
-/// Chromatic probe-garbage scrub (`NOVA_AMBIENT_CHROMA_SCRUB=0|1`, default `1`):
+/// Opt-in chromatic probe-garbage scrub (`NOVA_AMBIENT_CHROMA_SCRUB=1`; off by default):
 /// drops acid-green (`> 2.5x max(r, b)`) and electric-cyan (`r < 0.35 * min(g, b)`)
 /// spikes left by stale screen probes on thin foliage edges.
 fn chroma_scrub() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        let v = match std::env::var("NOVA_AMBIENT_CHROMA_SCRUB") {
-            Ok(s) => {
-                let s = s.trim().to_lowercase();
-                !(s == "0" || s == "off" || s == "false")
-            }
-            Err(_) => true,
-        };
-        if std::env::var_os("NOVA_AMBIENT_CHROMA_SCRUB").is_some() {
+        let raw = std::env::var_os("NOVA_AMBIENT_CHROMA_SCRUB");
+        let v = chroma_scrub_for(raw.as_deref());
+        if raw.is_some() {
             tracing::warn!(target: "nova", chroma_scrub = v, "nova ambient: NOVA_AMBIENT_CHROMA_SCRUB");
         }
         v
     })
+}
+
+fn chroma_scrub_for(env: Option<&std::ffi::OsStr>) -> bool {
+    env.is_some_and(|v| v == "1")
 }
 
 const SOURCE: &str = r#"
@@ -1200,4 +1223,35 @@ pub fn run_reflect(list: &ID3D12GraphicsCommandList, states: &mut crate::states:
         uav_barrier(list);
     }
     true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn defaults_without_hwrt_match_stand_in_profile() {
+        assert_eq!(default_mode(false), Mode::Estimate(0.8));
+        assert_eq!(default_air_mult(false), 1.0);
+        assert_eq!(default_reflect_mult(false), 3.0);
+        assert_eq!(default_specular(false), Some(Specular { share: 0.8, sky: 0.1 }));
+    }
+
+    #[test]
+    fn defaults_with_hwrt_match_native_rt_profile() {
+        assert_eq!(default_mode(true), Mode::Off);
+        assert_eq!(default_air_mult(true), 1.2);
+        assert_eq!(default_reflect_mult(true), 1.5);
+        assert_eq!(default_specular(true), None);
+    }
+
+    #[test]
+    fn chroma_scrub_defaults_off_and_enables_only_for_one() {
+        let s = std::ffi::OsStr::new;
+        assert!(!chroma_scrub_for(None));
+        assert!(!chroma_scrub_for(Some(s("0"))));
+        assert!(!chroma_scrub_for(Some(s("false"))));
+        assert!(!chroma_scrub_for(Some(s("true"))));
+        assert!(chroma_scrub_for(Some(s("1"))));
+    }
 }

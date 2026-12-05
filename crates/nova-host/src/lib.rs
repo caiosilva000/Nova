@@ -43,6 +43,7 @@ mod gputime;
 mod splash;
 #[cfg(windows)]
 mod twin;
+pub mod i18n;
 pub mod osd;
 
 use nova_d3d12x::device::{self, Backend};

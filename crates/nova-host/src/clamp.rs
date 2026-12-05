@@ -63,7 +63,7 @@ void main(uint3 id : SV_DispatchThreadID) {
         cost = w.x * w.y;
     } else if (kind == 2) {
         g = src.Load3(at);
-        g = min(g, uint3(65535u, 65535u, 65535u));
+        g = min(g, uint3(1048576u, 65535u, 65535u));
         if (!live || (g.y != 0 && g.x > GROUPS / g.y) || (g.z != 0 && g.x * g.y > GROUPS / g.z)) g = uint3(0, 0, 0);
         cost = g.x * g.y * g.z * 64u;
     } else if (kind == 3) {
@@ -301,22 +301,17 @@ pub fn mesh_stats() -> [u32; 6] {
     out
 }
 
-fn transition(list: &ID3D12GraphicsCommandList, r: &ID3D12Resource, before: D3D12_RESOURCE_STATES, after: D3D12_RESOURCE_STATES) {
-    let b = D3D12_RESOURCE_BARRIER {
-        Type: D3D12_RESOURCE_BARRIER_TYPE_TRANSITION,
+fn uav_barrier(r: &ID3D12Resource) -> D3D12_RESOURCE_BARRIER {
+    D3D12_RESOURCE_BARRIER {
+        Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
         Anonymous: D3D12_RESOURCE_BARRIER_0 {
-            Transition: std::mem::ManuallyDrop::new(D3D12_RESOURCE_TRANSITION_BARRIER {
-                // SAFETY: a borrowed pointer for the call (not released: ManuallyDrop).
+            UAV: std::mem::ManuallyDrop::new(D3D12_RESOURCE_UAV_BARRIER {
+                // SAFETY: borrowed pointer for the call (not released: ManuallyDrop).
                 pResource: unsafe { std::mem::transmute_copy(r) },
-                Subresource: D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
-                StateBefore: before,
-                StateAfter: after,
             }),
         },
         ..Default::default()
-    };
-    // SAFETY: an open list; a buffer of ours.
-    unsafe { list.ResourceBarrier(&[b]) };
+    }
 }
 
 /// Clamped records of an execution: where they are (the scratch buffer, offset) and how many.
@@ -327,10 +322,11 @@ pub struct Clamped {
 }
 
 /// Copies and clamps the records at title address `arguments` (and applies the count at `count`) on `list`, charging
-/// the list's `budget_slot`; the caller binds its own pipeline again afterwards (ours was bound) and runs [`execute`]
-/// (or [`release`] if the draw is dropped so the scratch buffer returns to COMMON).
+/// the list's `budget_slot` and tracking `scratch` state through `states`; the caller binds its own pipeline again
+/// afterwards (ours was bound) and runs [`execute`].
 pub fn clamp(
     list: &ID3D12GraphicsCommandList,
+    states: &mut crate::states::ListStates,
     budget_slot: &mut Option<u32>,
     kind: u32,
     stride: u32,
@@ -370,15 +366,12 @@ pub fn clamp(
     let inline_reset = first_on_list && records == 1;
     let kind_flags = (kind & 0xff) | (u32::from(count_va.is_some()) << 8) | (u32::from(inline_reset) << 9);
     let constants = [kind_flags, stride, records as u32, at as u32, budget_off];
-    let uav = D3D12_RESOURCE_BARRIER {
-        Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
-        Anonymous: D3D12_RESOURCE_BARRIER_0 { UAV: std::mem::ManuallyDrop::new(D3D12_RESOURCE_UAV_BARRIER::default()) },
-        ..Default::default()
-    };
+    states.want(list, &p.scratch, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+    let scratch_uav = uav_barrier(&p.scratch);
     // SAFETY: an open list; buffers of ours and the title's memory, which outlive it.
     unsafe {
-        // What wrote the records is done first.
-        list.ResourceBarrier(std::slice::from_ref(&uav));
+        // Targeted UAV barrier on `scratch` only (avoids a full-GPU NULL UAV stall).
+        list.ResourceBarrier(std::slice::from_ref(&scratch_uav));
         list.SetComputeRootSignature(&p.root);
         list.SetPipelineState(&p.pso);
         list.SetComputeRootShaderResourceView(1, args_va);
@@ -389,36 +382,19 @@ pub fn clamp(
             let zero = [0u32, 0, 0, 0, budget_off];
             list.SetComputeRoot32BitConstants(0, 5, zero.as_ptr().cast(), 0);
             list.Dispatch(1, 1, 1);
-            let scratch_uav = D3D12_RESOURCE_BARRIER {
-                Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
-                Anonymous: D3D12_RESOURCE_BARRIER_0 {
-                    UAV: std::mem::ManuallyDrop::new(D3D12_RESOURCE_UAV_BARRIER {
-                        // SAFETY: borrowed pointer for the call (not released: ManuallyDrop).
-                        pResource: std::mem::transmute_copy(&p.scratch),
-                    }),
-                },
-                ..Default::default()
-            };
-            list.ResourceBarrier(&[scratch_uav]);
+            let reset_uav = uav_barrier(&p.scratch);
+            list.ResourceBarrier(&[reset_uav]);
         }
         list.SetComputeRoot32BitConstants(0, 5, constants.as_ptr().cast(), 0);
         list.Dispatch((records as u32).div_ceil(64), 1, 1);
     }
-    // (The scratch buffer was promoted from COMMON to UNORDERED_ACCESS by the dispatch.)
-    transition(list, &p.scratch, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT);
+    states.want(list, &p.scratch, D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT);
     bump_clamped();
     Some(Clamped { buffer: &p.scratch, offset: at, records: records as u32 })
 }
 
-/// Gives the scratch buffer back to COMMON when a clamped execution is not run (avoids leaving it in INDIRECT_ARGUMENT).
-pub fn release(list: &ID3D12GraphicsCommandList, c: &Clamped) {
-    transition(list, c.buffer, D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT, D3D12_RESOURCE_STATE_COMMON);
-}
-
-/// Runs the clamped records with `signature`, then gives the scratch buffer back to COMMON (the next clamp, in this
-/// list or another, promotes it again).
+/// Runs the clamped records with `signature` (`scratch` stays in `INDIRECT_ARGUMENT` via `states`).
 pub fn execute(list: &ID3D12GraphicsCommandList, signature: &ID3D12CommandSignature, c: &Clamped) {
     // SAFETY: an open list with its state set; the scratch buffer is ours.
     unsafe { list.ExecuteIndirect(signature, c.records, c.buffer, c.offset, None::<&ID3D12Resource>, 0) };
-    release(list, c);
 }

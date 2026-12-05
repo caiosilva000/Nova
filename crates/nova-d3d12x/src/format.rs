@@ -35,22 +35,60 @@ pub fn linear(format: u32) -> u32 {
     }
 }
 
-/// The typeless format of a colour format's family (for textures viewed in more than one of its formats).
+/// The typeless format of a colour or depth format's family (covers all 22 DXGI typeless families).
 pub fn typeless_of(format: u32) -> Option<u32> {
-    match format {
-        28 | 29 | 30 | 31 | 32 => Some(27),
-        87 | 91 => Some(90),
-        88 | 93 => Some(92),
+    match pc_format(format) {
+        1 | 2 | 3 | 4 => Some(1),                 // R32G32B32A32
+        5 | 6 | 7 | 8 => Some(5),                 // R32G32B32
+        9 | 10 | 11 | 12 | 13 | 14 => Some(9),    // R16G16B16A16
+        15 | 16 | 17 | 18 => Some(15),            // R32G32
+        19 | 20 | 21 | 22 => Some(19),            // R32G8X24
+        23 | 24 | 25 => Some(23),                 // R10G10B10A2
+        27 | 28 | 29 | 30 | 31 | 32 => Some(27),  // R8G8B8A8
+        33 | 34 | 35 | 36 | 37 | 38 => Some(33),  // R16G16
+        39 | 40 | 41 | 42 | 43 => Some(39),       // R32
+        44 | 45 | 46 | 47 => Some(44),            // R24G8
+        48 | 49 | 50 | 51 | 52 => Some(48),       // R8G8
+        53 | 54 | 55 | 56 | 57 | 58 | 59 => Some(53), // R16
+        60 | 61 | 62 | 63 | 64 => Some(60),       // R8
+        70 | 71 | 72 => Some(70),                 // BC1
+        73 | 74 | 75 => Some(73),                 // BC2
+        76 | 77 | 78 => Some(76),                 // BC3
+        79 | 80 | 81 => Some(79),                 // BC4
+        82 | 83 | 84 => Some(82),                 // BC5
+        87 | 90 | 91 => Some(90),                 // B8G8R8A8
+        88 | 92 | 93 => Some(92),                 // B8G8R8X8
+        94 | 95 | 96 => Some(94),                 // BC6H
+        97 | 98 | 99 => Some(97),                 // BC7
         _ => None,
     }
 }
 
-/// The typed format a view of a typeless texture takes when the title's view names none: the family's UNORM.
+/// The typed format a view of a typeless texture takes when the title's view names none.
 pub fn typed_of(typeless: u32) -> u32 {
-    match typeless {
-        27 => 28,
-        90 => 87,
-        92 => 88,
+    match pc_format(typeless) {
+        1 => 2,   // R32G32B32A32_FLOAT
+        5 => 6,   // R32G32B32_FLOAT
+        9 => 10,  // R16G16B16A16_FLOAT
+        15 => 16, // R32G32_FLOAT
+        19 => 21, // R32_FLOAT_X8X24_TYPELESS
+        23 => 24, // R10G10B10A2_UNORM
+        27 => 28, // R8G8B8A8_UNORM
+        33 => 34, // R16G16_FLOAT
+        39 => 41, // R32_FLOAT
+        44 => 46, // R24_UNORM_X8_TYPELESS
+        48 => 49, // R8G8_UNORM
+        53 => 54, // R16_FLOAT
+        60 => 61, // R8_UNORM
+        70 => 71, // BC1_UNORM
+        73 => 74, // BC2_UNORM
+        76 => 77, // BC3_UNORM
+        79 => 80, // BC4_UNORM
+        82 => 83, // BC5_UNORM
+        90 => 87, // B8G8R8A8_UNORM
+        92 => 88, // B8G8R8X8_UNORM
+        94 => 95, // BC6H_UF16
+        97 => 98, // BC7_UNORM
         other => other,
     }
 }

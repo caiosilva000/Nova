@@ -45,6 +45,9 @@ pub fn requested() -> bool {
         let nova_on = std::env::var_os("NOVA_HW_RT").is_some_and(|v| v == "1");
         let nvrt_on = std::env::var_os("NVRT_HW_RT").is_some_and(|v| v == "1");
         let on = nova_on || nvrt_on;
+        if on {
+            set_on_tlas_alloc(crate::descriptor::refresh_tlas_views);
+        }
         if on && !nvrt_on {
             // Ensure `nvrt_shader::emit::hw_rt()` and `shader_cache::fingerprint()` see it.
             // SAFETY: called once at startup (HLE module registration) before shader worker threads run.
@@ -121,7 +124,6 @@ static ON_TLAS_ALLOC: OnceLock<fn(u64, u64, &ID3D12Resource)> = OnceLock::new();
 
 /// Registers a callback invoked whenever a new host TLAS buffer is allocated for `console_va`
 /// (used by `descriptor.rs` to refresh cached TLAS SRVs if needed).
-#[allow(dead_code)]
 pub(crate) fn set_on_tlas_alloc(f: fn(u64, u64, &ID3D12Resource)) {
     let _ = ON_TLAS_ALLOC.set(f);
 }

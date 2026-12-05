@@ -627,6 +627,9 @@ fn host_texture(resource: This) -> Option<HostTexture> {
                 }
                 return Some(existing_info);
             }
+            if d.flags & 2 != 0 && (118..=120).contains(&d.format) {
+                crate::twin::note_depth16(&t.texture);
+            }
             all.insert(resource as usize, HostEntry { info: t.clone(), paged: paged_backing });
             HOST_TEX_COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             HOST_TEX_BYTES.fetch_add(vram_bytes, std::sync::atomic::Ordering::Relaxed);
@@ -669,7 +672,31 @@ pub(crate) fn rtv_of(view: &TargetRecord) -> Option<(D3D12_CPU_DESCRIPTOR_HANDLE
     } else if typeless {
         // (A typeless texture's view must name a format: the title's own, mip 0.)
         desc.Format = DXGI_FORMAT(t.view as i32);
-        desc.ViewDimension = D3D12_RTV_DIMENSION_TEXTURE2D;
+        // SAFETY: a live texture.
+        let td = unsafe { t.texture.GetDesc() };
+        let layers = u32::from(td.DepthOrArraySize);
+        let samples = td.SampleDesc.Count > 1;
+        if td.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE1D {
+            if layers > 1 {
+                desc.ViewDimension = D3D12_RTV_DIMENSION_TEXTURE1DARRAY;
+                desc.Anonymous.Texture1DArray = D3D12_TEX1D_ARRAY_RTV { MipSlice: 0, FirstArraySlice: 0, ArraySize: layers };
+            } else {
+                desc.ViewDimension = D3D12_RTV_DIMENSION_TEXTURE1D;
+            }
+        } else if td.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D {
+            desc.ViewDimension = D3D12_RTV_DIMENSION_TEXTURE3D;
+            desc.Anonymous.Texture3D = D3D12_TEX3D_RTV { MipSlice: 0, FirstWSlice: 0, WSize: layers };
+        } else if samples && layers > 1 {
+            desc.ViewDimension = D3D12_RTV_DIMENSION_TEXTURE2DMSARRAY;
+            desc.Anonymous.Texture2DMSArray = D3D12_TEX2DMS_ARRAY_RTV { FirstArraySlice: 0, ArraySize: layers };
+        } else if samples {
+            desc.ViewDimension = D3D12_RTV_DIMENSION_TEXTURE2DMS;
+        } else if layers > 1 {
+            desc.ViewDimension = D3D12_RTV_DIMENSION_TEXTURE2DARRAY;
+            desc.Anonymous.Texture2DArray = D3D12_TEX2D_ARRAY_RTV { MipSlice: 0, FirstArraySlice: 0, ArraySize: layers, PlaneSlice: 0 };
+        } else {
+            desc.ViewDimension = D3D12_RTV_DIMENSION_TEXTURE2D;
+        }
     }
     let described = view.described != 0 || typeless;
     // SAFETY: a live texture; a slot of ours.
@@ -755,6 +782,9 @@ pub fn forget(resource: usize) {
 pub struct NovaList {
     alloc: ID3D12CommandAllocator,
     pub(crate) list: ID3D12GraphicsCommandList,
+    /// Cached `QueryInterface` casts of `list` (avoiding per-command `cast()` on `DepthBounds`/`DispatchMesh`).
+    pub(crate) list1: Option<ID3D12GraphicsCommandList1>,
+    pub(crate) list6: Option<ID3D12GraphicsCommandList6>,
     pub(crate) open: bool,
     /// Whether the list recorded anything for the GPU since its reset (lists with nothing are not run).
     pub(crate) work: bool,
@@ -776,6 +806,8 @@ pub struct NovaList {
     pub(crate) readbacks: Vec<crate::draw::Readback>,
     /// Dynamic placed-texture addresses referenced by draws in the current list piece (checked at submit time).
     pub(crate) placed_uses: Vec<u64>,
+    /// Depth/depth-stencil twins written by the current command on this list, published right after it (twin.rs).
+    pub(crate) written_twins: Vec<std::sync::Arc<crate::twin::Twin>>,
     /// (Local diagnostic.) The last compute stages bound in this list (FNV names), newest last.
     pub(crate) recent_compute: [u64; 4],
     /// Its last Close succeeded and it was not reset since: only such a list is run (running one D3D12 did not close
@@ -887,9 +919,13 @@ pub fn new_list() -> Option<Box<dyn HostList>> {
     unsafe {
         let alloc: ID3D12CommandAllocator = g.device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT).ok()?;
         let list: ID3D12GraphicsCommandList = g.device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &alloc, None).ok()?;
+        let list1 = list.cast::<ID3D12GraphicsCommandList1>().ok();
+        let list6 = list.cast::<ID3D12GraphicsCommandList6>().ok();
         Some(Box::new(NovaList {
             alloc,
             list,
+            list1,
+            list6,
             open: true,
             work: false,
             held: Vec::new(),
@@ -901,6 +937,7 @@ pub fn new_list() -> Option<Box<dyn HostList>> {
             times: Default::default(),
             readbacks: Vec::new(),
             placed_uses: Vec::new(),
+            written_twins: Vec::new(),
             recent_compute: [0; 4],
             closed_ok: false,
             parts: Vec::new(),
@@ -987,6 +1024,7 @@ impl HostList for NovaList {
     }
 
     fn close(&mut self) {
+        self.written_twins.clear();
         crate::draw::closing(self);
         if self.open {
             crate::gputime::closing(&self.list, &mut self.times);
@@ -1085,6 +1123,9 @@ impl HostList for NovaList {
             readbacks: std::mem::take(&mut self.readbacks),
             placed_uses: std::mem::take(&mut self.placed_uses),
         };
+        self.list1 = self.list.cast::<ID3D12GraphicsCommandList1>().ok();
+        self.list6 = self.list.cast::<ID3D12GraphicsCommandList6>().ok();
+        self.written_twins.clear();
         self.parts.push(part);
         self.closed_ok = false;
         self.open = true;

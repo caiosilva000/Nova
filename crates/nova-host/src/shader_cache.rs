@@ -88,6 +88,7 @@ fn fingerprint() -> &'static [u8] {
         if nvrt_shader::emit::early_depth() {
             bytes.extend_from_slice(b"NVRT_EARLY_DEPTH=1\0");
         }
+        bytes.extend_from_slice(b"with_program=1\0");
         bytes.extend_from_slice(&nvrt_shader::emit::shader_opt().to_le_bytes());
         bytes
     })
@@ -103,11 +104,31 @@ pub fn translator_id() -> [u8; 32] {
     *h.finalize().as_bytes()
 }
 
-fn key(container: &[u8]) -> String {
+/// Variant of a linked mesh/pixel translation, cached apart from the plain shader.
+pub enum MeshLink<'a> {
+    Pixel,
+    Mesh(Option<&'a [u8]>),
+}
+
+fn variant_key(container: &[u8], link: Option<&MeshLink<'_>>) -> String {
     let mut h = blake3::Hasher::new();
     h.update(fingerprint());
     for v in nvrt_shader::emit::host_settings() {
         h.update(&v.to_le_bytes());
+    }
+    if let Some(link) = link {
+        match link {
+            MeshLink::Pixel => {
+                h.update(b"linked pixel");
+            }
+            MeshLink::Mesh(pixel) => {
+                h.update(b"linked mesh");
+                if let Some(pixel) = pixel {
+                    h.update(&(pixel.len() as u64).to_le_bytes());
+                    h.update(pixel);
+                }
+            }
+        }
     }
     h.update(container);
     h.finalize().to_hex().to_string()
@@ -115,11 +136,30 @@ fn key(container: &[u8]) -> String {
 
 /// The translation of a console shader container, from the disk when it is there.
 pub fn host_shader(container: &[u8]) -> Result<HostShader, String> {
-    let translate = || nvrt_shader::emit::translate(container).map_err(|e| e.to_string());
+    shader_variant(container, None)
+}
+
+/// The linked translation of a mesh or paired pixel shader container, cached apart from its plain one.
+pub fn linked_shader(container: &[u8], link: MeshLink<'_>) -> Result<HostShader, String> {
+    shader_variant(container, Some(link))
+}
+
+fn shader_variant(container: &[u8], link: Option<MeshLink<'_>>) -> Result<HostShader, String> {
+    let translate = || {
+        let prog_hex = blake3::hash(container).to_hex();
+        nvrt_shader::emit::with_program(&prog_hex.as_str()[..16], || {
+            match &link {
+                None => nvrt_shader::emit::translate(container),
+                Some(MeshLink::Pixel) => nvrt_shader::emit::link_pixel(container),
+                Some(MeshLink::Mesh(pixel)) => nvrt_shader::emit::link_mesh(container, *pixel),
+            }
+            .map_err(|e| e.to_string())
+        })
+    };
     let Some(dir) = folder() else {
         return translate();
     };
-    let k = key(container);
+    let k = variant_key(container, link.as_ref());
     let path = dir.join(&k[..2]).join(format!("{k}.vsh"));
     if let Some(s) = std::fs::read(&path).ok().and_then(|b| decode(&b)) {
         COUNTS[0].fetch_add(1, Relaxed);
@@ -342,4 +382,28 @@ fn decode(bytes: &[u8]) -> Option<HostShader> {
         root_indexed_views,
         ray_queries,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{MeshLink, variant_key};
+
+    #[test]
+    fn linked_variant_keys_stay_distinct_from_plain_and_each_other() {
+        let container = b"dummy-container";
+        let plain = variant_key(container, None);
+        let pixel = variant_key(container, Some(&MeshLink::Pixel));
+        let mesh_depth = variant_key(container, Some(&MeshLink::Mesh(None)));
+        let mesh_ps_a = variant_key(container, Some(&MeshLink::Mesh(Some(b"dxil-a"))));
+        let mesh_ps_b = variant_key(container, Some(&MeshLink::Mesh(Some(b"dxil-b"))));
+
+        let all = [&plain, &pixel, &mesh_depth, &mesh_ps_a, &mesh_ps_b];
+        for (i, a) in all.iter().enumerate() {
+            for (j, b) in all.iter().enumerate() {
+                if i != j {
+                    assert_ne!(a, b);
+                }
+            }
+        }
+    }
 }

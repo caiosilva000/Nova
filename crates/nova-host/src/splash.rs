@@ -115,6 +115,12 @@ unsafe extern "system" {
     fn GdiFlush() -> i32;
 }
 
+#[repr(C)]
+struct Point {
+    x: i32,
+    y: i32,
+}
+
 #[link(name = "user32")]
 unsafe extern "system" {
     fn GetAsyncKeyState(vkey: i32) -> i16;
@@ -123,6 +129,9 @@ unsafe extern "system" {
     fn GetWindowLongW(hwnd: *mut c_void, index: i32) -> i32;
     fn SetWindowLongW(hwnd: *mut c_void, index: i32, new_long: i32) -> i32;
     fn GetWindowRect(hwnd: *mut c_void, rect: *mut RECT) -> i32;
+    fn GetClientRect(hwnd: *mut c_void, rect: *mut RECT) -> i32;
+    fn GetCursorPos(pt: *mut Point) -> i32;
+    fn ScreenToClient(hwnd: *mut c_void, pt: *mut Point) -> i32;
     fn SetWindowPos(
         hwnd: *mut c_void,
         insert_after: *mut c_void,
@@ -136,6 +145,7 @@ unsafe extern "system" {
     fn GetMonitorInfoW(hmonitor: *mut c_void, info: *mut MonitorInfo) -> i32;
 }
 
+const VK_LBUTTON: i32 = 0x01;
 const VK_RETURN: i32 = 0x0D;
 const VK_ESCAPE: i32 = 0x1B;
 const VK_SPACE: i32 = 0x20;
@@ -145,9 +155,24 @@ const VK_1: i32 = 0x31;
 const VK_2: i32 = 0x32;
 const VK_3: i32 = 0x33;
 const VK_4: i32 = 0x34;
+const VK_L: i32 = 0x4C;
 const VK_W: i32 = 0x57;
 const VK_S: i32 = 0x53;
 const VK_F11: i32 = 0x7A;
+
+// Shared card & header badge geometry in native 1920x1080 canvas coordinates.
+const CARD_X: i32 = 200;
+const CARD_Y: i32 = 88;
+const CARD_W: i32 = WIDTH as i32 - 400; // 1520
+const CARD_H: i32 = HEIGHT as i32 - 176; // 904
+const FS_BADGE_W: i32 = 360;
+const FS_BADGE_H: i32 = 54;
+const FS_BADGE_X: i32 = CARD_X + CARD_W - FS_BADGE_W - 64;
+const FS_BADGE_Y: i32 = CARD_Y + 46;
+const LANG_BADGE_W: i32 = 220;
+const LANG_BADGE_H: i32 = 54;
+const LANG_BADGE_X: i32 = FS_BADGE_X - LANG_BADGE_W - 14;
+const LANG_BADGE_Y: i32 = FS_BADGE_Y;
 
 const GWL_STYLE: i32 = -16;
 const GWL_EXSTYLE: i32 = -20;
@@ -182,6 +207,32 @@ fn window_focused() -> bool {
 fn key_down(vk: i32) -> bool {
     // SAFETY: Win32 key state query.
     unsafe { (GetAsyncKeyState(vk) as u16 & 0x8000) != 0 }
+}
+
+fn cursor_in_lang_badge() -> bool {
+    // SAFETY: Win32 cursor and client rect queries on the foreground window owned by this process.
+    unsafe {
+        let fg = GetForegroundWindow();
+        if fg.is_null() {
+            return false;
+        }
+        let mut pt = Point { x: 0, y: 0 };
+        let mut rc = RECT::default();
+        if GetCursorPos(&mut pt) == 0 || ScreenToClient(fg, &mut pt) == 0 || GetClientRect(fg, &mut rc) == 0 {
+            return false;
+        }
+        let cw = rc.right - rc.left;
+        let ch = rc.bottom - rc.top;
+        if cw <= 0 || ch <= 0 {
+            return false;
+        }
+        let cx = ((pt.x as i64) * (WIDTH as i64) / (cw as i64)) as i32;
+        let cy = ((pt.y as i64) * (HEIGHT as i64) / (ch as i64)) as i32;
+        cx >= LANG_BADGE_X
+            && cx <= LANG_BADGE_X + LANG_BADGE_W
+            && cy >= LANG_BADGE_Y
+            && cy <= LANG_BADGE_Y + LANG_BADGE_H
+    }
 }
 
 // ---------- Live F11 borderless fullscreen toggle (persisted to %LOCALAPPDATA%\nova\display.txt) ----------
@@ -650,6 +701,8 @@ struct KeyEdges {
     k2: bool,
     k3: bool,
     k4: bool,
+    lang: bool,
+    lmb: bool,
 }
 
 #[derive(Default)]
@@ -662,6 +715,8 @@ struct Keys {
     k2: bool,
     k3: bool,
     k4: bool,
+    lang: bool,
+    lmb: bool,
 }
 
 impl Keys {
@@ -678,6 +733,8 @@ impl Keys {
         let n2 = key_down(VK_2);
         let n3 = key_down(VK_3);
         let n4 = key_down(VK_4);
+        let l = key_down(VK_L);
+        let m = key_down(VK_LBUTTON);
         let edges = KeyEdges {
             up: u && !self.up,
             down: d && !self.down,
@@ -687,8 +744,10 @@ impl Keys {
             k2: n2 && !self.k2,
             k3: n3 && !self.k3,
             k4: n4 && !self.k4,
+            lang: l && !self.lang,
+            lmb: m && !self.lmb,
         };
-        *self = Self { up: u, down: d, enter: e, esc: x, k1: n1, k2: n2, k3: n3, k4: n4 };
+        *self = Self { up: u, down: d, enter: e, esc: x, k1: n1, k2: n2, k3: n3, k4: n4, lang: l, lmb: m };
         edges
     }
 }
@@ -799,6 +858,9 @@ fn draw_ui(
     elapsed: Duration,
     eta_secs: Option<u64>,
 ) {
+    let lang = crate::i18n::current();
+    let tr = crate::i18n::splash(lang);
+
     c.clear(theme::BG);
 
     // Subtle top/bottom neon accent strips across the screen.
@@ -806,31 +868,33 @@ fn draw_ui(
     c.fill_gradient_h(0, HEIGHT as i32 - 4, WIDTH as i32, 4, theme::CYAN, theme::PINK);
 
     // Centered card (native 1080p layout).
-    let cx = 200;
-    let cy = 88;
-    let cw = WIDTH as i32 - 400; // 1520
-    let ch = HEIGHT as i32 - 176; // 904
+    let cx = CARD_X;
+    let cy = CARD_Y;
+    let cw = CARD_W;
+    let ch = CARD_H;
     c.fill_rect(cx, cy, cw, ch, theme::CARD);
     c.stroke_rect(cx, cy, cw, ch, 2, theme::BORDER);
     c.fill_gradient_h(cx + 2, cy + 2, cw - 4, 8, theme::PINK, theme::CYAN);
 
     // Header.
     c.text(c.font_title, cx + 64, cy + 40, "NOVA", theme::PINK);
-    c.text(c.font_title, cx + 244, cy + 40, "SHADER & PIPELINE CACHE", theme::CYAN);
-    c.text(c.font_small, cx + 64, cy + 104, "D3D12.X TRANSLATION LAYER  ·  STARTUP CACHE PRE-BUILD", theme::MUTED);
+    c.text(c.font_body, cx + 224, cy + 56, tr.header_title, theme::CYAN);
+    c.text(c.font_small, cx + 64, cy + 104, tr.header_subtitle, theme::MUTED);
+
+    // Clickable live language toggle badge (`[L]` cycles EN -> PT -> ES -> RU -> ZH).
+    c.fill_rect(LANG_BADGE_X, LANG_BADGE_Y, LANG_BADGE_W, LANG_BADGE_H, theme::ROW_HI);
+    c.stroke_rect(LANG_BADGE_X, LANG_BADGE_Y, LANG_BADGE_W, LANG_BADGE_H, 2, theme::PINK);
+    let lang_badge = format!("[L]  {} · {}", lang.short_code(), lang.label());
+    c.text(c.font_small, LANG_BADGE_X + 18, LANG_BADGE_Y + 15, &lang_badge, theme::TEXT);
 
     // Top-right live display mode badge (F11 toggles immediately and persists).
     let (is_fs, recently_saved) = display_status();
-    let badge_w = 430;
-    let badge_h = 54;
-    let bx_badge = cx + cw - badge_w - 64;
-    let by_badge = cy + 46;
-    c.fill_rect(bx_badge, by_badge, badge_w, badge_h, theme::ROW_HI);
-    c.stroke_rect(bx_badge, by_badge, badge_w, badge_h, 2, if is_fs { theme::MINT } else { theme::BORDER });
-    let mode_text = if is_fs { "F11  BORDERLESS FULLSCREEN" } else { "F11  WINDOWED MODE" };
-    c.text(c.font_mono, bx_badge + 20, by_badge + 14, mode_text, if is_fs { theme::MINT } else { theme::CYAN });
+    c.fill_rect(FS_BADGE_X, FS_BADGE_Y, FS_BADGE_W, FS_BADGE_H, theme::ROW_HI);
+    c.stroke_rect(FS_BADGE_X, FS_BADGE_Y, FS_BADGE_W, FS_BADGE_H, 2, if is_fs { theme::MINT } else { theme::BORDER });
+    let mode_text = if is_fs { tr.badge_fullscreen } else { tr.badge_windowed };
+    c.text(c.font_small, FS_BADGE_X + 20, FS_BADGE_Y + 15, mode_text, if is_fs { theme::MINT } else { theme::CYAN });
     if recently_saved {
-        c.text(c.font_small, bx_badge, by_badge + badge_h + 6, "Saved for next launch", theme::AMBER);
+        c.text(c.font_small, FS_BADGE_X, FS_BADGE_Y + FS_BADGE_H + 6, tr.saved_next_launch, theme::AMBER);
     }
 
     c.fill_rect(cx + 64, cy + 150, cw - 128, 2, theme::DIVIDER);
@@ -839,37 +903,26 @@ fn draw_ui(
 
     match phase {
         Phase::Prompt => {
-            c.text(c.font_head, cx + 64, cy + 174, "Choose how to prepare shaders and pipelines before the menu:", theme::TEXT);
+            c.text(c.font_head, cx + 64, cy + 174, tr.prompt_heading, theme::TEXT);
             let status = format!(
-                "Registered: {} pipelines  |  Fast queue: {}  |  Built: {}  |  Shaders: {}",
+                "{}: {} {}  |  {}: {}  |  {}: {}  |  {}: {}",
+                tr.stat_registered,
                 format_num(p.registered_pipelines),
+                tr.stat_pipelines_unit,
+                tr.stat_fast_queue,
                 format_num(rem_fast),
+                tr.stat_built,
                 format_num(p.pipelines_made),
+                tr.stat_shaders,
                 format_num(p.shaders_translated)
             );
             c.text(c.font_body, cx + 64, cy + 224, &status, theme::LABEL);
 
             let options: [(&str, &str, Rgb); 4] = [
-                (
-                    "[1]  FULL PRE-COMPILE  (ALL PIPELINES & SHADERS)",
-                    "Compiles every registered pipeline before the menu (periodic saves; press ESC anytime to keep progress).",
-                    theme::MINT,
-                ),
-                (
-                    "[2]  FAST PRE-WARM  (USED PIPELINES ONLY)",
-                    "Translates shaders and compiles pipelines from previous runs (pipelines.used). Faster start.",
-                    theme::CYAN,
-                ),
-                (
-                    "[3]  SHADERS ONLY  (CPU TRANSLATION)",
-                    "Fast CPU-only shader translation to disk cache. Host pipelines compile in the background while playing.",
-                    theme::PINK,
-                ),
-                (
-                    "[4]  SKIP  -  BUILD IN BACKGROUND",
-                    "Enter the game immediately while shaders and pipelines compile asynchronously.",
-                    theme::AMBER,
-                ),
+                (tr.opt1_title, tr.opt1_desc, theme::MINT),
+                (tr.opt2_title, tr.opt2_desc, theme::CYAN),
+                (tr.opt3_title, tr.opt3_desc, theme::PINK),
+                (tr.opt4_title, tr.opt4_desc, theme::AMBER),
             ];
 
             let oh = 114;
@@ -899,10 +952,10 @@ fn draw_ui(
             // Footer hints.
             c.fill_rect(cx + 64, cy + ch - 84, cw - 128, 2, theme::DIVIDER);
             c.text(
-                c.font_mono,
+                c.font_small,
                 cx + 64,
                 cy + ch - 56,
-                "UP/DOWN SELECT  ENTER CONFIRM  1 FULL  2 FAST  3 SHADERS  4/ESC SKIP  F11 FULLSCREEN",
+                tr.prompt_footer,
                 theme::MUTED,
             );
         }
@@ -919,12 +972,12 @@ fn draw_ui(
             let pct = if done_phase { 100 } else { (frac * 100.0).round() as u32 };
 
             let heading = match (done_phase, mode) {
-                (true, BuildMode::All) => "Full pipeline & shader pre-compile complete!",
-                (true, BuildMode::UsedOnly) => "Fast pipeline & shader pre-warm complete!",
-                (true, BuildMode::ShadersOnly) => "Shader pre-translation complete!",
-                (false, BuildMode::All) => "Full pre-compile: compiling ALL registered pipelines & shaders...",
-                (false, BuildMode::UsedOnly) => "Fast pre-warm: compiling used pipelines & shaders...",
-                (false, BuildMode::ShadersOnly) => "Pre-translating shaders to DXIL cache...",
+                (true, BuildMode::All) => tr.done_all,
+                (true, BuildMode::UsedOnly) => tr.done_used,
+                (true, BuildMode::ShadersOnly) => tr.done_shaders,
+                (false, BuildMode::All) => tr.building_all,
+                (false, BuildMode::UsedOnly) => tr.building_used,
+                (false, BuildMode::ShadersOnly) => tr.building_shaders,
             };
             c.text(
                 c.font_head,
@@ -938,18 +991,12 @@ fn draw_ui(
                 cx + 64,
                 cy + 264,
                 if done_phase {
-                    "Cache saved to disk. Entering the game..."
+                    tr.done_subtitle
                 } else {
                     match mode {
-                        BuildMode::All => {
-                            "Progress is saved periodically to pipelines.bin. Press ESC anytime to keep progress and play."
-                        }
-                        BuildMode::UsedOnly => {
-                            "Compiled pipelines are cached on disk so future launches start much faster."
-                        }
-                        BuildMode::ShadersOnly => {
-                            "Translating console shaders on CPU threads. Host pipelines will compile in background."
-                        }
+                        BuildMode::All => tr.building_all_sub,
+                        BuildMode::UsedOnly => tr.building_used_sub,
+                        BuildMode::ShadersOnly => tr.building_shaders_sub,
                     }
                 },
                 theme::LABEL,
@@ -976,16 +1023,16 @@ fn draw_ui(
             } else {
                 eta_secs.map_or_else(|| "--:--".to_owned(), format_mmss)
             };
-            let timing_line = format!("ELAPSED  {}     ETA  {}", format_mmss(elapsed.as_secs()), eta_str);
-            c.text(c.font_mono, bx + bw - 500, by + bh + 24, &timing_line, theme::LABEL);
+            let timing_line = format!("{}  {}     {}  {}", tr.elapsed_label, format_mmss(elapsed.as_secs()), tr.eta_label, eta_str);
+            c.text(c.font_body, bx + bw - 520, by + bh + 22, &timing_line, theme::LABEL);
 
             // Stats boxes.
             let sy = by + bh + 106;
             let col_w = (bw - 48) / 3;
             let cards = [
-                ("SHADERS TRANSLATED", format_num(p.shaders_translated), theme::CYAN),
-                ("PIPELINES BUILT", format_num(p.pipelines_made), theme::MINT),
-                ("REMAINING", format_num(rem), if rem == 0 { theme::MINT } else { theme::PINK }),
+                (tr.card_shaders, format_num(p.shaders_translated), theme::CYAN),
+                (tr.card_pipelines, format_num(p.pipelines_made), theme::MINT),
+                (tr.card_remaining, format_num(rem), if rem == 0 { theme::MINT } else { theme::PINK }),
             ];
             for (idx, (label, val, col)) in cards.iter().enumerate() {
                 let x = bx + idx as i32 * (col_w + 24);
@@ -998,13 +1045,13 @@ fn draw_ui(
             // Footer.
             c.fill_rect(cx + 64, cy + ch - 84, cw - 128, 2, theme::DIVIDER);
             c.text(
-                c.font_mono,
+                c.font_small,
                 cx + 64,
                 cy + ch - 56,
                 if done_phase {
-                    "STARTING GAME..."
+                    tr.footer_starting
                 } else {
-                    "ESC  SKIP AND CONTINUE IN BACKGROUND     F11  TOGGLE BORDERLESS FULLSCREEN"
+                    tr.footer_building
                 },
                 theme::MUTED,
             );
@@ -1036,6 +1083,12 @@ pub fn step_and_upload(g: &Gpu, list: &ID3D12GraphicsCommandList) -> Option<ID3D
 
     let mut p = crate::pso::progress();
     let k = s.keys.poll();
+
+    if matches!(s.phase, Phase::Prompt | Phase::Building(_)) && (k.lang || (k.lmb && cursor_in_lang_badge())) {
+        let next = crate::i18n::cycle_next();
+        crate::osd::persist_lang(next);
+        tracing::info!(target: "nova", lang = next.code(), "nova splash: switched UI language");
+    }
 
     match s.phase {
         Phase::Prompt => {

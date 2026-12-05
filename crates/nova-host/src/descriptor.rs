@@ -11,7 +11,7 @@
 
 use std::collections::HashMap;
 use std::sync::{Mutex, RwLock};
-use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed};
 
 use nova_d3d12x::heap::{DescriptorHeap, locate};
 use nova_d3d12x::object::This;
@@ -87,8 +87,8 @@ impl RingRefresh {
     }
 }
 
-/// Dynamic ring state guarded by its own tiny mutex so `relocate_table` runs 100% under `HEAPS.read()`
-/// without ever taking a global `HEAPS.write()` lock, plus a cross-list cache valid within the current ring quarter.
+/// Dynamic ring state guarded by its own `RwLock` so `relocate_table` runs 100% under `HEAPS.read()`
+/// without ever taking a global `HEAPS.write()` lock, and all 8 recording threads hit the cross-list cache in parallel!
 struct DynRing {
     next: u32,
     quarter: u32,
@@ -129,6 +129,10 @@ pub struct HostHeap {
     textures: FastMap<u32, (ID3D12Resource, bool)>,
     /// Dense 1-bit-per-slot presence mask for `textures`.
     tex_bits: Vec<u64>,
+    /// Slots holding a hardware ray-tracing TLAS SRV (`slot -> console_va`), for [`refresh_tlas_views`].
+    tlas_slots: HashMap<u32, u64>,
+    /// Retained host TLAS buffers (`slot -> ID3D12Resource`) so a TLAS cannot be freed while a descriptor points to it.
+    tlas_kept: HashMap<u32, ID3D12Resource>,
     /// The title heap's memory (slot 0's handle), its slot size, end address, and power-of-two shift.
     title_start: u64,
     title_step: u64,
@@ -138,9 +142,9 @@ pub struct HostHeap {
     /// index exceeds the 1M shader-visible heap cap.
     dyn_base: u32,
     dyn_len: u32,
-    /// Dynamic ring state + cross-list cache guarded by its own tiny mutex so `relocate_table`
-    /// runs 100% under `HEAPS.read()` without ever taking a global `HEAPS.write()` lock!
-    dyn_ring: Mutex<DynRing>,
+    /// Dynamic ring state + cross-list cache guarded by its own `RwLock` so `relocate_table`
+    /// runs 100% under `HEAPS.read()` and cache hits run in parallel across all recording threads!
+    dyn_ring: RwLock<DynRing>,
 }
 
 /// The dynamic ring's slots. With 16,384 it wrapped several times a frame in gameplay and its tables were written over
@@ -257,7 +261,12 @@ impl HostHeap {
     fn set_stride(&mut self, index: u32, w: u32) {
         let i = index as usize;
         if let Some(e) = self.strides.get_mut(i) {
+            if *e == w {
+                return;
+            }
             *e = w;
+        } else {
+            return;
         }
         if index < self.count
             && let Some((_, _, at, len)) = &self.strides_gpu
@@ -314,6 +323,26 @@ impl HostHeap {
                 if self.tex_bits.get(w).is_some_and(|&e| e & bit != 0) {
                     self.textures.remove(&index);
                     self.tex_bits[w] &= !bit;
+                }
+            }
+        }
+    }
+
+    #[inline]
+    fn set_tlas(&mut self, index: u32, tlas: Option<(u64, Option<ID3D12Resource>)>) {
+        match tlas {
+            Some((va, kept)) => {
+                self.tlas_slots.insert(index, va);
+                if let Some(res) = kept {
+                    self.tlas_kept.insert(index, res);
+                } else {
+                    self.tlas_kept.remove(&index);
+                }
+            }
+            None => {
+                if !self.tlas_slots.is_empty() {
+                    self.tlas_slots.remove(&index);
+                    self.tlas_kept.remove(&index);
                 }
             }
         }
@@ -521,6 +550,65 @@ struct ResolvedSlot {
     addr: u64,
     cb: Option<RingRefresh>,
     tex: Option<(ID3D12Resource, bool)>,
+    tlas: Option<(u64, Option<ID3D12Resource>)>,
+}
+
+/// Stack-backed small buffer for `ResolvedSlot` (up to 16 slots inline, overflowing to `Vec`) so `prepare_table`
+/// avoids per-call heap allocations on the common path.
+struct ResolvedBuf {
+    stack: [std::mem::MaybeUninit<ResolvedSlot>; 16],
+    start: usize,
+    len: usize,
+    overflow: Vec<ResolvedSlot>,
+}
+
+impl ResolvedBuf {
+    #[inline]
+    fn new() -> Self {
+        Self {
+            stack: [const { std::mem::MaybeUninit::uninit() }; 16],
+            start: 0,
+            len: 0,
+            overflow: Vec::new(),
+        }
+    }
+
+    #[inline]
+    fn is_empty(&self) -> bool {
+        self.start == self.len && self.overflow.is_empty()
+    }
+
+    #[inline]
+    fn push(&mut self, slot: ResolvedSlot) {
+        if self.len < self.stack.len() {
+            self.stack[self.len].write(slot);
+            self.len += 1;
+        } else {
+            self.overflow.push(slot);
+        }
+    }
+
+    #[inline]
+    fn drain_each(&mut self, mut f: impl FnMut(ResolvedSlot)) {
+        while self.start < self.len {
+            let i = self.start;
+            self.start = i + 1;
+            // SAFETY: `i` is in `start..len` (initialized in `push`) and `start` is advanced before `f` runs.
+            f(unsafe { self.stack[i].assume_init_read() });
+        }
+        for slot in self.overflow.drain(..) {
+            f(slot);
+        }
+    }
+}
+
+impl Drop for ResolvedBuf {
+    fn drop(&mut self) {
+        for i in self.start..self.len {
+            // SAFETY: indices `start..len` were initialized in `push` and not yet drained.
+            unsafe { self.stack[i].assume_init_drop() };
+        }
+    }
 }
 
 /// Slots the title filled by copying descriptors itself (its own memory copies of the 32-byte slots, not
@@ -569,6 +657,11 @@ pub fn ensure(heap: This, index: u32, n: u32) {
                 addr: sh.addrs.get(si as usize).copied().unwrap_or(0),
                 cb: if sh.has_cb(si) { sh.cbs.get(&si).copied() } else { None },
                 tex: if sh.has_tex(si) { sh.textures.get(&si).cloned() } else { None },
+                tlas: if !sh.tlas_slots.is_empty() {
+                    sh.tlas_slots.get(&si).map(|&va| (va, sh.tlas_kept.get(&si).cloned()))
+                } else {
+                    None
+                },
             });
         }
         if !resolved.is_empty() {
@@ -605,6 +698,7 @@ pub fn ensure(heap: This, index: u32, n: u32) {
             }
             hm.set_cb(r.i, r.cb);
             hm.set_tex(r.i, r.tex);
+            hm.set_tlas(r.i, r.tlas);
         }
     });
     if ensured_count > 0 {
@@ -617,11 +711,18 @@ pub fn ensure(heap: This, index: u32, n: u32) {
     }
 }
 
-/// Fast combined path for `root_indexed_views`: brings in a single `memcpy`-copied slot if changed and records any
-/// dynamic placed-texture dependency under a single `HEAPS.read()` lock on the common unchanged path.
-pub fn ensure_slot_and_collect_placed(heap: This, slot: u32, placed: &mut Vec<u64>) {
+/// Fast combined path for `root_indexed_views`: brings in a single `memcpy`-copied slot if changed, transitions any
+/// host-rendered texture it points to, and refreshes/records any ring CB/buffer or placed-texture dependency under a
+/// single `HEAPS.read()` lock on the common unchanged path.
+pub fn ensure_slot_and_collect_placed(
+    heap: This,
+    slot: u32,
+    placed: &mut Vec<u64>,
+    refreshed: &mut FastSet<(u64, u64)>,
+    mut on_tex: impl FnMut(&ID3D12Resource, bool),
+) {
     enum Action {
-        Done(Option<u64>),
+        Done(Option<RingRefresh>),
         Update(Box<ResolvedSlot>, D3D12_DESCRIPTOR_HEAP_TYPE),
     }
     let action = with_read(|all| {
@@ -650,33 +751,32 @@ pub fn ensure_slot_and_collect_placed(heap: This, slot: u32, placed: &mut Vec<u6
                         addr: sh.addrs.get(si as usize).copied().unwrap_or(0),
                         cb: if sh.has_cb(si) { sh.cbs.get(&si).copied() } else { None },
                         tex: if sh.has_tex(si) { sh.textures.get(&si).cloned() } else { None },
+                        tlas: if !sh.tlas_slots.is_empty() {
+                            sh.tlas_slots.get(&si).map(|&va| (va, sh.tlas_kept.get(&si).cloned()))
+                        } else {
+                            None
+                        },
                     }),
                     h.kind,
                 );
             }
         }
-        let placed_addr = if h.has_cb(slot)
-            && let Some(&RingRefresh::PlacedTex(addr)) = h.cbs.get(&slot)
+        if h.has_tex(slot)
+            && let Some((tex, is_uav)) = h.textures.get(&slot)
         {
-            Some(addr)
-        } else {
-            None
-        };
-        Action::Done(placed_addr)
+            on_tex(tex, *is_uav);
+        }
+        let cb = if h.has_cb(slot) { h.cbs.get(&slot).copied() } else { None };
+        Action::Done(cb)
     });
     match action {
-        Action::Done(Some(addr)) => {
-            if !placed.contains(&addr) {
-                placed.push(addr);
-            }
+        Action::Done(Some(r)) => {
+            r.run_or_record(placed, refreshed);
         }
         Action::Done(None) => {}
         Action::Update(r, copy_kind) => {
-            let ResolvedSlot { i, src, write, from, to_shadow, to_visible, stride, kind, addr, cb, tex } = *r;
-            let placed_addr = match cb {
-                Some(RingRefresh::PlacedTex(addr)) => Some(addr),
-                _ => None,
-            };
+            let ResolvedSlot { i, src, write, from, to_shadow, to_visible, stride, kind, addr, cb, tex, tlas } = *r;
+            let tex_for_barrier = tex.clone();
             let did_update = with(|all| {
                 let Some(hm) = all.get_mut(&(heap as usize)) else {
                     return false;
@@ -696,6 +796,7 @@ pub fn ensure_slot_and_collect_placed(heap: This, slot: u32, placed: &mut Vec<u6
                 }
                 hm.set_cb(i, cb);
                 hm.set_tex(i, tex);
+                hm.set_tlas(i, tlas);
                 true
             });
             if did_update
@@ -708,10 +809,11 @@ pub fn ensure_slot_and_collect_placed(heap: This, slot: u32, placed: &mut Vec<u6
                     g.device.CopyDescriptorsSimple(1, to_visible, from, copy_kind);
                 }
             }
-            if let Some(addr) = placed_addr
-                && !placed.contains(&addr)
-            {
-                placed.push(addr);
+            if let Some((t, is_uav)) = tex_for_barrier {
+                on_tex(&t, is_uav);
+            }
+            if let Some(r) = cb {
+                r.run_or_record(placed, refreshed);
             }
         }
     }
@@ -996,7 +1098,7 @@ pub(crate) fn prepare_table(
     let mut cbs_stack = [RingRefresh::Cb(0, 0); 16];
     let mut cbs_len = 0usize;
     let mut cbs_overflow: Vec<RingRefresh> = Vec::new();
-    let mut resolved: Vec<ResolvedSlot> = Vec::new();
+    let mut resolved = ResolvedBuf::new();
     let mut copy_step = 0usize;
     let mut copy_kind = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
     // Fast path: shared read lock -- scan `tag_at` AND resolve source metadata here using `last_sh` caching so
@@ -1008,8 +1110,9 @@ pub(crate) fn prepare_table(
         if do_ensure && h.visible.is_some() {
             let end = index.saturating_add(n).min(h.count.saturating_sub(1));
             let mut last_sh: Option<&HostHeap> = Some(h);
+            let title_step = h.title_step;
+            let mut at = h.title_start + u64::from(index) * title_step;
             for i in index..end {
-                let at = h.title_start + u64::from(i) * h.title_step;
                 if let Some((src, write)) = nova_d3d12x::view::tag_at(at)
                     && src != at
                     && h.sources.get(i as usize) != Some(&(src, write))
@@ -1030,8 +1133,14 @@ pub(crate) fn prepare_table(
                         addr: sh.addrs.get(si as usize).copied().unwrap_or(0),
                         cb: if sh.has_cb(si) { sh.cbs.get(&si).copied() } else { None },
                         tex: if sh.has_tex(si) { sh.textures.get(&si).cloned() } else { None },
+                        tlas: if !sh.tlas_slots.is_empty() {
+                            sh.tlas_slots.get(&si).map(|&va| (va, sh.tlas_kept.get(&si).cloned()))
+                        } else {
+                            None
+                        },
                     });
                 }
+                at += title_step;
             }
             if !resolved.is_empty() {
                 copy_step = h.step as usize;
@@ -1065,8 +1174,9 @@ pub(crate) fn prepare_table(
                 }
             } else {
                 let mut last_sh: Option<&HostHeap> = Some(h);
+                let title_step = h.title_step;
+                let mut at = h.title_start + u64::from(index) * title_step;
                 for i in index..range_end {
-                    let at = h.title_start + u64::from(i) * h.title_step;
                     if let Some((src, _)) = nova_d3d12x::view::tag_at(at)
                         && let Some((sh, si)) = locate_in_all(all, src, last_sh)
                     {
@@ -1081,6 +1191,7 @@ pub(crate) fn prepare_table(
                     {
                         on_tex(tex, *is_uav);
                     }
+                    at += title_step;
                 }
             }
         }
@@ -1101,9 +1212,9 @@ pub(crate) fn prepare_table(
                 return;
             };
             if do_ensure && hm.visible.is_some() {
-                for r in resolved {
+                resolved.drain_each(|r| {
                     if hm.sources.get(r.i as usize) == Some(&(r.src, r.write)) {
-                        continue;
+                        return;
                     }
                     if pair_len < STACK_PAIRS {
                         shadow_stack[pair_len].write((r.to_shadow, r.from));
@@ -1126,7 +1237,8 @@ pub(crate) fn prepare_table(
                     }
                     hm.set_cb(r.i, r.cb);
                     hm.set_tex(r.i, r.tex);
-                }
+                    hm.set_tlas(r.i, r.tlas);
+                });
             }
             let range_end = index.saturating_add(n);
             if do_ensure && !hm.cbs.is_empty() {
@@ -1196,28 +1308,42 @@ pub fn collect_placed_slot(heap: This, index: u32, placed: &mut Vec<u64>) {
     }
 }
 
+type BindlessSeenMap = FastMap<usize, (u64, Vec<(u64, u32)>)>;
+static BINDLESS_LAST_HEAP: AtomicUsize = AtomicUsize::new(0);
+static BINDLESS_LAST_FRAME: AtomicU64 = AtomicU64::new(u64::MAX);
+static BINDLESS_SEEN: Mutex<Option<BindlessSeenMap>> = Mutex::new(None);
+
 /// Brings in any bindless slots copied into a visible view heap by title `memcpy` (for shaders using SLOT_STRIDES = 255
-/// / DX12_RESOURCE_HEAP_PTR), throttled to at most once per presented frame. Scans title tags **outside** the global
-/// `HEAPS` mutex so worker command-list recording threads are never stalled during the 1M-slot scan!
+/// / DX12_RESOURCE_HEAP_PTR), throttled to at most once per presented frame per heap. Scans title tags **outside** the
+/// global `HEAPS` mutex so worker command-list recording threads are never stalled during the 1M-slot scan!
 pub fn ensure_bindless(heap: This) {
-    static LAST_FRAME: AtomicU64 = AtomicU64::new(u64::MAX);
+    let heap_key = heap as usize;
     let frame = crate::present::PRESENT_FRAME.load(Relaxed);
-    if LAST_FRAME.swap(frame, Relaxed) == frame {
+    if BINDLESS_LAST_HEAP.load(Relaxed) == heap_key && BINDLESS_LAST_FRAME.load(Relaxed) == frame {
         return;
     }
     let Some((title_start, title_step, count)) = with_read(|all| {
-        all.get(&(heap as usize))
+        all.get(&heap_key)
             .filter(|h| h.visible.is_some())
             .map(|h| (h.title_start, h.title_step, h.count))
     }) else {
         return;
     };
     let limit = count.saturating_sub(1);
-    // Lock-free scan of title memory tags against a local cache of last-seen `(src, write)` per slot.
-    static SEEN: Mutex<Vec<(u64, u32)>> = Mutex::new(Vec::new());
+    // Lock-free scan of title memory tags against a per-heap cache of last-seen `(src, write)` per slot.
     let mut dirty: Vec<u32> = Vec::new();
     {
-        let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+        let mut guard = BINDLESS_SEEN.lock().unwrap_or_else(|e| e.into_inner());
+        let map = guard.get_or_insert_with(FastMap::default);
+        let (last_frame, seen) = map.entry(heap_key).or_insert_with(|| (u64::MAX, Vec::new()));
+        if *last_frame == frame {
+            BINDLESS_LAST_HEAP.store(heap_key, Relaxed);
+            BINDLESS_LAST_FRAME.store(frame, Relaxed);
+            return;
+        }
+        *last_frame = frame;
+        BINDLESS_LAST_HEAP.store(heap_key, Relaxed);
+        BINDLESS_LAST_FRAME.store(frame, Relaxed);
         if seen.len() < limit as usize {
             seen.resize(limit as usize, (0, 0));
         }
@@ -1278,6 +1404,11 @@ pub fn ensure_bindless(heap: This) {
                 addr: sh.addrs.get(si as usize).copied().unwrap_or(0),
                 cb: if sh.has_cb(si) { sh.cbs.get(&si).copied() } else { None },
                 tex: if sh.has_tex(si) { sh.textures.get(&si).cloned() } else { None },
+                tlas: if !sh.tlas_slots.is_empty() {
+                    sh.tlas_slots.get(&si).map(|&va| (va, sh.tlas_kept.get(&si).cloned()))
+                } else {
+                    None
+                },
             });
         }
     });
@@ -1310,6 +1441,7 @@ pub fn ensure_bindless(heap: This) {
             }
             hm.set_cb(r.i, r.cb);
             hm.set_tex(r.i, r.tex);
+            hm.set_tlas(r.i, r.tlas);
         }
     });
     if ensured_count > 0 {
@@ -1391,9 +1523,9 @@ pub(crate) fn relocate_table(
         copy_step = step as usize;
         let mut last_sh: Option<&HostHeap> = Some(h);
         let mut tags_hash: u64 = 0xcbf29ce484222325;
+        let mut at = title_start + u64::from(title_index) * title_step;
         for k in 0..n {
             let ti = title_index.saturating_add(k);
-            let at = title_start + u64::from(ti) * title_step;
             let mut from_opt: Option<D3D12_CPU_DESCRIPTOR_HANDLE> = None;
             let mut stride = 0u32;
             let mut tag_mix: u64 = 0;
@@ -1455,27 +1587,40 @@ pub(crate) fn relocate_table(
             }
             strides_buf[k as usize].write(stride);
             tags_hash = (tags_hash ^ tag_mix).wrapping_mul(0x100000001b3);
+            at += title_step;
         }
         let (slot, hit) = {
-            let mut ring = h.dyn_ring.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(&(cached_slot, cached_hash)) = ring.cache.get(&(title_index, n))
-                && cached_hash == tags_hash
-            {
+            let cached = {
+                let ring = h.dyn_ring.read().unwrap_or_else(|e| e.into_inner());
+                ring.cache
+                    .get(&(title_index, n))
+                    .copied()
+                    .filter(|&(_, cached_hash)| cached_hash == tags_hash)
+                    .map(|(cached_slot, _)| cached_slot)
+            };
+            if let Some(cached_slot) = cached {
                 (cached_slot, true)
             } else {
-                let off = if ring.next + n > dyn_len { 0 } else { ring.next };
-                ring.next = off + n;
-                let quarter_len = (dyn_len / 4).max(1);
-                let q = ((off + n - 1) / quarter_len).min(3);
-                if q != ring.quarter {
-                    ring.marks[((q + 2) % 4) as usize] = g.submitted();
-                    need_fence = std::mem::take(&mut ring.marks[q as usize]);
-                    ring.quarter = q;
-                    ring.cache.clear();
+                let mut ring = h.dyn_ring.write().unwrap_or_else(|e| e.into_inner());
+                if let Some(&(cached_slot, cached_hash)) = ring.cache.get(&(title_index, n))
+                    && cached_hash == tags_hash
+                {
+                    (cached_slot, true)
+                } else {
+                    let off = if ring.next + n > dyn_len { 0 } else { ring.next };
+                    ring.next = off + n;
+                    let quarter_len = (dyn_len / 4).max(1);
+                    let q = ((off + n - 1) / quarter_len).min(3);
+                    if q != ring.quarter {
+                        ring.marks[((q + 2) % 4) as usize] = g.submitted();
+                        need_fence = std::mem::take(&mut ring.marks[q as usize]);
+                        ring.quarter = q;
+                        ring.cache.clear();
+                    }
+                    let s = dyn_base + off;
+                    ring.cache.insert((title_index, n), (s, tags_hash));
+                    (s, false)
                 }
-                let s = dyn_base + off;
-                ring.cache.insert((title_index, n), (s, tags_hash));
-                (s, false)
             }
         };
         if !hit {
@@ -1701,6 +1846,8 @@ pub fn made(heap: This) {
             cbs_bits: vec![0; bit_words],
             textures: FastMap::default(),
             tex_bits: vec![0; bit_words],
+            tlas_slots: HashMap::new(),
+            tlas_kept: HashMap::new(),
             title_start,
             title_step,
             title_end,
@@ -1720,7 +1867,7 @@ pub fn made(heap: This) {
             visible,
             dyn_base,
             dyn_len,
-            dyn_ring: Mutex::new(DynRing { next: 0, quarter: 0, marks: [0; 4], cache: FastMap::default() }),
+            dyn_ring: RwLock::new(DynRing { next: 0, quarter: 0, marks: [0; 4], cache: FastMap::default() }),
         };
         COUNTS[5].fetch_add(1, Relaxed);
         if d.count > cap || COUNTS[5].load(Relaxed) <= 8 {
@@ -1777,7 +1924,14 @@ pub unsafe fn null_raw_uav(device: &ID3D12Device, at: D3D12_CPU_DESCRIPTOR_HANDL
 }
 
 pub fn gone(heap: This) {
-    with(|all| all.remove(&(heap as usize)));
+    let heap_key = heap as usize;
+    with(|all| all.remove(&heap_key));
+    if BINDLESS_LAST_HEAP.load(Relaxed) == heap_key {
+        BINDLESS_LAST_HEAP.store(0, Relaxed);
+    }
+    if let Some(m) = BINDLESS_SEEN.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
+        m.remove(&heap_key);
+    }
 }
 
 fn handle(start: usize, step: u32, index: u32) -> D3D12_CPU_DESCRIPTOR_HANDLE {
@@ -1912,10 +2066,17 @@ fn width_of(r: &ID3D12Resource) -> u64 {
 }
 
 /// Creates a host `RaytracingAccelerationStructure` SRV at `at` for `console_va` (falls back to a null SRV if HWRT is inactive).
-unsafe fn make_tlas_srv(device: &ID3D12Device, console_va: u64, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> bool {
-    let (host_va, _kept) = crate::hwrt::tlas_for_descriptor(console_va);
+/// Records `(console_va, kept)` in `out_tlas` so the caller tracks the slot for `refresh_tlas_views` and retains the host TLAS resource.
+unsafe fn make_tlas_srv(
+    device: &ID3D12Device,
+    console_va: u64,
+    at: D3D12_CPU_DESCRIPTOR_HANDLE,
+    out_tlas: &mut Option<(u64, Option<ID3D12Resource>)>,
+) -> bool {
+    let (host_va, kept) = crate::hwrt::tlas_for_descriptor(console_va);
     if host_va == 0 {
-        null_srv(device, at, true);
+        // SAFETY: `at` is a live CPU descriptor slot of our shadow heap.
+        unsafe { null_srv(device, at, true) };
         return false;
     }
     let d = D3D12_SHADER_RESOURCE_VIEW_DESC {
@@ -1930,7 +2091,67 @@ unsafe fn make_tlas_srv(device: &ID3D12Device, console_va: u64, at: D3D12_CPU_DE
     };
     // SAFETY: `at` is a live CPU descriptor slot of our shadow heap; `host_va` is a live host TLAS GPU VA.
     unsafe { device.CreateShaderResourceView(None::<&ID3D12Resource>, Some(&raw const d), at) };
+    *out_tlas = Some((console_va, kept));
     true
+}
+
+/// Hardware ray tracing: rewrites every tracked TLAS SRV slot viewing `console_va` across all heaps
+/// (shadow + visible) to point at `host_va`, and updates the retained `ID3D12Resource`.
+pub(crate) fn refresh_tlas_views(console_va: u64, host_va: u64, kept: &ID3D12Resource) {
+    if console_va == 0 || host_va == 0 {
+        return;
+    }
+    let Some(g) = gpu() else {
+        return;
+    };
+    let mut targets: Vec<(D3D12_CPU_DESCRIPTOR_HANDLE, Option<D3D12_CPU_DESCRIPTOR_HANDLE>)> = Vec::new();
+    with(|all| {
+        for h in all.values_mut() {
+            if h.kind != D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV || h.tlas_slots.is_empty() {
+                continue;
+            }
+            let matching: Vec<u32> = h
+                .tlas_slots
+                .iter()
+                .filter_map(|(&idx, &va)| (va == console_va).then_some(idx))
+                .collect();
+            if matching.is_empty() {
+                continue;
+            }
+            let has_vis = h.visible.is_some();
+            for idx in matching {
+                h.tlas_kept.insert(idx, kept.clone());
+                let shadow = handle(h.shadow_start, h.step, idx);
+                let vis = (has_vis && idx < h.count).then(|| handle(h.visible_start, h.step, idx));
+                targets.push((shadow, vis));
+            }
+            if has_vis {
+                h.dyn_ring.write().unwrap_or_else(|e| e.into_inner()).cache.clear();
+            }
+        }
+    });
+    if targets.is_empty() {
+        return;
+    }
+    let desc = D3D12_SHADER_RESOURCE_VIEW_DESC {
+        Format: DXGI_FORMAT_UNKNOWN,
+        ViewDimension: D3D12_SRV_DIMENSION_RAYTRACING_ACCELERATION_STRUCTURE,
+        Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+        Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+            RaytracingAccelerationStructure: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_SRV {
+                Location: host_va,
+            },
+        },
+    };
+    for (shadow, vis) in targets {
+        // SAFETY: `shadow` and `vis` are live CPU descriptor handles of our heaps, and `host_va` is a live TLAS GPU VA.
+        unsafe {
+            g.device.CreateShaderResourceView(None::<&ID3D12Resource>, Some(&raw const desc), shadow);
+            if let Some(v) = vis {
+                g.device.CopyDescriptorsSimple(1, v, shadow, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+            }
+        }
+    }
 }
 
 /// Makes `v` at host slot `at` (a shadow slot); false: a null view was made instead.
@@ -1940,6 +2161,7 @@ fn make(
     at: D3D12_CPU_DESCRIPTOR_HANDLE,
     out_tex: &mut Option<(ID3D12Resource, bool)>,
     out_refresh: &mut Option<RingRefresh>,
+    out_tlas: &mut Option<(u64, Option<ID3D12Resource>)>,
 ) -> bool {
     // SAFETY (all): host descriptions of live resources into a slot of ours.
     unsafe {
@@ -1951,18 +2173,20 @@ fn make(
                 match crate::mem::gpu_address(address) {
                     None => WHY[0].fetch_add(1, Relaxed),
                     Some((va, _)) if va % 256 != 0 => WHY[1].fetch_add(1, Relaxed),
-                    Some((_, room)) if u64::from(size) > room => WHY[2].fetch_add(1, Relaxed),
+                    Some((_, room)) if u64::from(size) > room && (room & !255) < 256 => WHY[2].fetch_add(1, Relaxed),
                     _ => 0,
                 };
                 if let Some((gpu_va, room)) = crate::mem::gpu_address(address)
                     && gpu_va % 256 == 0
                     && size > 0
                     && size <= 65536
-                    && u64::from(size) <= room
                 {
-                    let desc = D3D12_CONSTANT_BUFFER_VIEW_DESC { BufferLocation: gpu_va, SizeInBytes: size };
-                    device.CreateConstantBufferView(Some(&raw const desc), at);
-                    return true;
+                    let clamped = u64::from(size).min(room & !255) as u32;
+                    if clamped >= 256 {
+                        let desc = D3D12_CONSTANT_BUFFER_VIEW_DESC { BufferLocation: gpu_va, SizeInBytes: clamped };
+                        device.CreateConstantBufferView(Some(&raw const desc), at);
+                        return true;
+                    }
                 }
                 // Not 256-aligned (the console takes 16): a 256-aligned copy of ours, made on the GPU before the
                 // submission's lists run (placed.rs `constant_copy`).
@@ -1987,7 +2211,7 @@ fn make(
                     if console_va == 0 && !resource.is_null() {
                         console_va = (*resource.cast::<Resource>()).address();
                     }
-                    return make_tlas_srv(device, console_va, at);
+                    return make_tlas_srv(device, console_va, at, out_tlas);
                 }
                 // Non-RT/DS/UAV title texture backed by title memory (e.g. CPU-decoded Bink Y/Cb/Cr video planes,
                 // UI/font atlases): detile from title memory via `placed::view` so CPU/DirectStorage writes reach the GPU
@@ -2052,13 +2276,13 @@ fn make(
                     }
                     Behind::Texture(t) => {
                         if crate::present::has_flag(&t, D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL) {
-                            if let Some(w) = depth_srv(&t, d.Format, d.ViewDimension) {
+                            if let Some(w) = depth_srv(&t, desc.is_some().then_some(&d)) {
                                 device.CreateShaderResourceView(&t, Some(&raw const w), at);
                                 *out_tex = Some((t, false));
                                 return true;
                             }
                             WHY[4].fetch_add(1, Relaxed);
-                            null_srv(device, at, false);
+                            null_srv_for_dim(device, at, desc.is_some().then_some(d.ViewDimension));
                             return false;
                         }
                         match tex_srv(&t, desc.is_some().then_some(&d)) {
@@ -2086,7 +2310,7 @@ fn make(
                                 "nova descriptors: a shader resource view with nothing behind it"
                             );
                         }
-                        null_srv(device, at, d.ViewDimension == D3D12_SRV_DIMENSION_BUFFER);
+                        null_srv_for_dim(device, at, desc.is_some().then_some(d.ViewDimension));
                         false
                     }
                 }
@@ -2148,7 +2372,7 @@ fn make(
                                     device.CreateUnorderedAccessView(&c, None::<&ID3D12Resource>, Some(&raw const w), at);
                                 }
                                 _ => {
-                                    null_uav(device, at, false);
+                                    null_uav_for_dim(device, at, desc.is_some().then_some(d.ViewDimension));
                                     return false;
                                 }
                             }
@@ -2177,7 +2401,7 @@ fn make(
                                     "nova descriptors: uav_no_flag"
                                 );
                             }
-                            null_uav(device, at, false);
+                            null_uav_for_dim(device, at, desc.is_some().then_some(d.ViewDimension));
                             return false;
                         }
                         match tex_uav(&t, desc.is_some().then_some(&d)) {
@@ -2198,7 +2422,7 @@ fn make(
                             };
                             tracing::warn!(target: "nova", null = resource.is_null(), dim, addr = format_args!("{addr:#x}"), width, view_dim = d.ViewDimension.0, fmt = d.Format.0, "nova descriptors: uav_nothing");
                         }
-                        null_uav(device, at, d.ViewDimension == D3D12_UAV_DIMENSION_BUFFER);
+                        null_uav_for_dim(device, at, desc.is_some().then_some(d.ViewDimension));
                         false
                     }
                 }
@@ -2211,7 +2435,7 @@ fn make(
                     if console_va == 0 {
                         console_va = u64::from_le_bytes(desc[40..48].try_into().unwrap_or([0; 8]));
                     }
-                    return make_tlas_srv(device, console_va, at);
+                    return make_tlas_srv(device, console_va, at, out_tlas);
                 }
                 // Buffers in title memory: a view of the memory itself, at the view's address.
                 let is_buffer = u32::from_le_bytes(resource[0..4].try_into().unwrap_or([0; 4])) == 1;
@@ -2330,7 +2554,8 @@ fn make(
                 }
                 COUNTS[2].fetch_add(1, Relaxed);
                 WHY[9].fetch_add(1, Relaxed);
-                null_srv(device, at, false);
+                let vdim = D3D12_SRV_DIMENSION(u32::from_le_bytes(desc[4..8].try_into().unwrap_or([0; 4])) as i32);
+                null_srv_for_dim(device, at, Some(vdim));
                 false
             }
             View::PlacedUnordered { resource, desc } => {
@@ -2358,7 +2583,12 @@ fn make(
                 }
                 COUNTS[2].fetch_add(1, Relaxed);
                 WHY[9].fetch_add(1, Relaxed);
-                null_uav(device, at, buffer);
+                if buffer {
+                    null_uav(device, at, true);
+                } else {
+                    let vdim = D3D12_UAV_DIMENSION(u32::from_le_bytes(desc[4..8].try_into().unwrap_or([0; 4])) as i32);
+                    null_uav_for_dim(device, at, Some(vdim));
+                }
                 false
             }
             View::Sampler { desc } => {
@@ -2392,14 +2622,24 @@ fn decode_sampler_x(desc: &[u8; 108]) -> D3D12_SAMPLER_DESC {
             _ => 3,     // CLAMP
         })
     };
-    let min_lod = f32_at(36);
+    let raw_min_lod = f32_at(36);
+    let min_lod = if raw_min_lod.is_finite() { raw_min_lod } else { 0.0 };
     let raw_max_lod = f32_at(40);
-    let mip_lod_bias = f32_at(44).clamp(-16.0, 15.99);
-    let max_aniso = u32_at(52).clamp(1, 16);
+    let raw_max_lod = if raw_max_lod.is_nan() {
+        f32::MAX
+    } else if raw_max_lod.is_infinite() {
+        if raw_max_lod.is_sign_positive() { f32::MAX } else { min_lod }
+    } else {
+        raw_max_lod
+    };
+    let raw_bias = f32_at(44);
+    let mip_lod_bias = if raw_bias.is_finite() { raw_bias.clamp(-16.0, 15.99) } else { 0.0 };
+    let raw_aniso = u32_at(52).clamp(1, 16);
     let cmp = u32_at(64);
     let border = [f32_at(68), f32_at(72), f32_at(76), f32_at(80)];
 
-    let is_aniso = (filter_mag >= 2 || filter_min >= 2) && max_aniso > 1;
+    let is_aniso = (filter_mag >= 2 || filter_min >= 2) && raw_aniso > 1;
+    let max_aniso = if is_aniso { raw_aniso } else { 1 };
     let basic: i32 = if is_aniso {
         0x55 // D3D12_FILTER_ANISOTROPIC
     } else {
@@ -2415,7 +2655,11 @@ fn decode_sampler_x(desc: &[u8; 108]) -> D3D12_SAMPLER_DESC {
         _ => 0,     // STANDARD
     };
     let max_lod = if filter_mip == 0 { min_lod } else { raw_max_lod.max(min_lod) };
-    let comparison_func = D3D12_COMPARISON_FUNC(if (1..=8).contains(&cmp) { cmp as i32 } else { 1 });
+    let comparison_func = if reduction == 0x80 {
+        D3D12_COMPARISON_FUNC(if (1..=8).contains(&cmp) { cmp as i32 } else { D3D12_COMPARISON_FUNC_NEVER.0 })
+    } else {
+        D3D12_COMPARISON_FUNC_NEVER
+    };
 
     D3D12_SAMPLER_DESC {
         Filter: D3D12_FILTER(basic | reduction),
@@ -2437,10 +2681,18 @@ fn typeless(f: i32) -> bool {
 }
 
 /// The format a view of a typeless host texture of `resource` takes for the title's `format`: the title's (in its
-/// stand-in, format::target_format) when it is of the texture's family, else the family's own (a view of 86, the
-/// stand-in's original, on an RGBA8 texture removed the device, run step3; Nova's `fits`).
-fn view_format(format: i32, resource: i32) -> DXGI_FORMAT {
-    let f = nova_d3d12x::format::target_format(format.max(0) as u32);
+/// stand-in, format::target_format) when it is of the texture's family (or castable 32-bit `R32 <-> R9G9B9E5`), else
+/// the family's own (a view of 86, the stand-in's original, on an RGBA8 texture removed the device, run step3; Nova's
+/// `fits`).
+fn view_format(format: i32, resource: i32, castable_32: bool) -> DXGI_FORMAT {
+    let pc = nova_d3d12x::format::pc_format(format.max(0) as u32);
+    if castable_32
+        && matches!(resource, 39 | 41 | 42 | 43 | 67)
+        && matches!(pc, 41 | 42 | 43 | 67)
+    {
+        return DXGI_FORMAT(pc as i32);
+    }
+    let f = nova_d3d12x::format::target_format(pc);
     let family = |x: u32| nova_d3d12x::format::typeless_of(x).unwrap_or(x);
     if f == 0 || typeless(f as i32) || family(f) != resource as u32 {
         DXGI_FORMAT(nova_d3d12x::format::typed_of(resource as u32) as i32)
@@ -2449,27 +2701,116 @@ fn view_format(format: i32, resource: i32) -> DXGI_FORMAT {
     }
 }
 
-/// SRV description for a depth texture (made typeless in present.rs::host_texture), picking the depth or stencil plane.
-fn depth_srv(t: &ID3D12Resource, wanted_format: DXGI_FORMAT, wanted_dim: D3D12_SRV_DIMENSION) -> Option<D3D12_SHADER_RESOURCE_VIEW_DESC> {
+/// Validates a D3D12 `Shader4ComponentMapping` (bit 12 set, no bits above bit 12, each 3-bit lane in `0..=5`),
+/// falling back to `D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING` if zero or invalid.
+fn sanitize_component_mapping(m: u32) -> u32 {
+    if (m & !0x1FFF) == 0
+        && (m & 0x1000) != 0
+        && (m & 7) <= 5
+        && ((m >> 3) & 7) <= 5
+        && ((m >> 6) & 7) <= 5
+        && ((m >> 9) & 7) <= 5
+    {
+        m
+    } else {
+        D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING
+    }
+}
+
+/// SRV description for a depth texture (made typeless in present.rs::host_texture), picking the depth or stencil plane
+/// and preserving the title's mip/slice/LOD/CubeArray ranges and `Shader4ComponentMapping`.
+fn depth_srv(t: &ID3D12Resource, title: Option<&D3D12_SHADER_RESOURCE_VIEW_DESC>) -> Option<D3D12_SHADER_RESOURCE_VIEW_DESC> {
     // SAFETY: a live resource.
     let r = unsafe { t.GetDesc() };
+    let wanted_format = title.map_or(DXGI_FORMAT(0), |s| s.Format);
     let (fmt, plane) = nova_d3d12x::format::depth_srv_of(r.Format.0 as u32, wanted_format.0 as u32)?;
+    let mapping = title.map_or(D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING, |s| {
+        sanitize_component_mapping(s.Shader4ComponentMapping)
+    });
     let mut d = D3D12_SHADER_RESOURCE_VIEW_DESC {
         Format: DXGI_FORMAT(fmt as i32),
-        Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+        Shader4ComponentMapping: mapping,
         ..Default::default()
     };
+    let mips = u32::from(r.MipLevels.max(1));
     let layers = u32::from(r.DepthOrArraySize.max(1));
-    if r.SampleDesc.Count > 1 {
+    let msaa = r.SampleDesc.Count > 1;
+    let clamp_mips = |most: &mut u32, count: &mut u32| {
+        *most = (*most).min(mips - 1);
+        if *count != u32::MAX {
+            *count = (*count).min(mips - *most).max(1);
+        }
+    };
+    let sanitize_lod = |v: f32| if v.is_finite() { v.max(0.0) } else { 0.0 };
+    if let Some(src) = title {
+        // SAFETY: reading the active union member selected by `src.ViewDimension`.
+        let matched = unsafe {
+            match src.ViewDimension {
+                D3D12_SRV_DIMENSION_TEXTURE2D if !msaa => {
+                    let mut t2 = src.Anonymous.Texture2D;
+                    clamp_mips(&mut t2.MostDetailedMip, &mut t2.MipLevels);
+                    t2.PlaneSlice = plane;
+                    t2.ResourceMinLODClamp = sanitize_lod(t2.ResourceMinLODClamp);
+                    d.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
+                    d.Anonymous.Texture2D = t2;
+                    true
+                }
+                D3D12_SRV_DIMENSION_TEXTURE2DARRAY if !msaa => {
+                    let mut a = src.Anonymous.Texture2DArray;
+                    clamp_mips(&mut a.MostDetailedMip, &mut a.MipLevels);
+                    a.FirstArraySlice = a.FirstArraySlice.min(layers - 1);
+                    a.ArraySize = a.ArraySize.min(layers - a.FirstArraySlice).max(1);
+                    a.PlaneSlice = plane;
+                    a.ResourceMinLODClamp = sanitize_lod(a.ResourceMinLODClamp);
+                    d.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2DARRAY;
+                    d.Anonymous.Texture2DArray = a;
+                    true
+                }
+                D3D12_SRV_DIMENSION_TEXTURE2DMS if msaa => {
+                    d.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2DMS;
+                    true
+                }
+                D3D12_SRV_DIMENSION_TEXTURE2DMSARRAY if msaa => {
+                    let mut a = src.Anonymous.Texture2DMSArray;
+                    a.FirstArraySlice = a.FirstArraySlice.min(layers - 1);
+                    a.ArraySize = a.ArraySize.min(layers - a.FirstArraySlice).max(1);
+                    d.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2DMSARRAY;
+                    d.Anonymous.Texture2DMSArray = a;
+                    true
+                }
+                D3D12_SRV_DIMENSION_TEXTURECUBE if !msaa && layers >= 6 && plane == 0 => {
+                    let mut c = src.Anonymous.TextureCube;
+                    clamp_mips(&mut c.MostDetailedMip, &mut c.MipLevels);
+                    c.ResourceMinLODClamp = sanitize_lod(c.ResourceMinLODClamp);
+                    d.ViewDimension = D3D12_SRV_DIMENSION_TEXTURECUBE;
+                    d.Anonymous.TextureCube = c;
+                    true
+                }
+                D3D12_SRV_DIMENSION_TEXTURECUBEARRAY if !msaa && layers >= 6 && plane == 0 => {
+                    let mut a = src.Anonymous.TextureCubeArray;
+                    clamp_mips(&mut a.MostDetailedMip, &mut a.MipLevels);
+                    a.First2DArrayFace = a.First2DArrayFace.min(layers - 6);
+                    let max_cubes = (layers - a.First2DArrayFace) / 6;
+                    a.NumCubes = a.NumCubes.min(max_cubes).max(1);
+                    a.ResourceMinLODClamp = sanitize_lod(a.ResourceMinLODClamp);
+                    d.ViewDimension = D3D12_SRV_DIMENSION_TEXTURECUBEARRAY;
+                    d.Anonymous.TextureCubeArray = a;
+                    true
+                }
+                _ => false,
+            }
+        };
+        if matched {
+            return Some(d);
+        }
+    }
+    if msaa {
         if layers > 1 {
             d.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2DMSARRAY;
             d.Anonymous.Texture2DMSArray = D3D12_TEX2DMS_ARRAY_SRV { ArraySize: layers, ..Default::default() };
         } else {
             d.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2DMS;
         }
-    } else if wanted_dim == D3D12_SRV_DIMENSION_TEXTURECUBE && layers == 6 && plane == 0 {
-        d.ViewDimension = D3D12_SRV_DIMENSION_TEXTURECUBE;
-        d.Anonymous.TextureCube = D3D12_TEXCUBE_SRV { MipLevels: u32::MAX, ..Default::default() };
     } else if layers == 1 {
         d.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
         d.Anonymous.Texture2D = D3D12_TEX2D_SRV { MipLevels: u32::MAX, PlaneSlice: plane, ..Default::default() };
@@ -2492,16 +2833,17 @@ fn tex_srv(t: &ID3D12Resource, title: Option<&D3D12_SHADER_RESOURCE_VIEW_DESC>) 
     let mips = u32::from(r.MipLevels.max(1));
     let layers = u32::from(r.DepthOrArraySize.max(1));
     let msaa = r.SampleDesc.Count > 1;
-    let fmt = if crate::present::is_castable_32(t) && matches!(src.Format.0, 41 | 42 | 43 | 67) {
+    let castable_32 = crate::present::is_castable_32(t);
+    let fmt = if castable_32 && matches!(src.Format.0, 41 | 42 | 43 | 67) {
         src.Format
     } else if typeless(r.Format.0) {
-        view_format(src.Format.0, r.Format.0)
+        view_format(src.Format.0, r.Format.0, castable_32)
     } else {
         r.Format
     };
     let mut d = *src;
     d.Format = fmt;
-    d.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+    d.Shader4ComponentMapping = sanitize_component_mapping(src.Shader4ComponentMapping);
     let clamp_mips = |most: &mut u32, count: &mut u32| {
         *most = (*most).min(mips - 1);
         if *count != u32::MAX {
@@ -2587,8 +2929,11 @@ fn tex_uav(t: &ID3D12Resource, title: Option<&D3D12_UNORDERED_ACCESS_VIEW_DESC>)
     let r = unsafe { t.GetDesc() };
     let mips = u32::from(r.MipLevels.max(1));
     let layers = u32::from(r.DepthOrArraySize.max(1));
-    let fmt = if typeless(r.Format.0) {
-        DXGI_FORMAT(nova_d3d12x::format::linear(view_format(src.Format.0, r.Format.0).0 as u32) as i32)
+    let castable_32 = crate::present::is_castable_32(t);
+    let fmt = if castable_32 && matches!(src.Format.0, 41 | 42 | 43) {
+        src.Format
+    } else if typeless(r.Format.0) {
+        DXGI_FORMAT(nova_d3d12x::format::linear(view_format(src.Format.0, r.Format.0, false).0 as u32) as i32)
     } else {
         DXGI_FORMAT(nova_d3d12x::format::linear(r.Format.0 as u32) as i32)
     };
@@ -2641,14 +2986,16 @@ fn tex_uav(t: &ID3D12Resource, title: Option<&D3D12_UNORDERED_ACCESS_VIEW_DESC>)
 fn whole_srv(t: &ID3D12Resource, format: DXGI_FORMAT) -> Option<D3D12_SHADER_RESOURCE_VIEW_DESC> {
     // SAFETY: a live resource.
     let r = unsafe { t.GetDesc() };
-    if !typeless(r.Format.0) {
+    let castable_32 = crate::present::is_castable_32(t);
+    let cast_32 = castable_32 && matches!(format.0, 41 | 42 | 43 | 67);
+    if !typeless(r.Format.0) && !(cast_32 && format != r.Format) {
         return None;
     }
     let mut d = D3D12_SHADER_RESOURCE_VIEW_DESC {
-        Format: if crate::present::is_castable_32(t) && matches!(format.0, 41 | 42 | 43 | 67) {
+        Format: if cast_32 {
             format
         } else {
-            view_format(format.0, r.Format.0)
+            view_format(format.0, r.Format.0, castable_32)
         },
         Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
         ..Default::default()
@@ -2673,12 +3020,18 @@ fn whole_srv(t: &ID3D12Resource, format: DXGI_FORMAT) -> Option<D3D12_SHADER_RES
 fn whole_uav(t: &ID3D12Resource, format: DXGI_FORMAT) -> Option<D3D12_UNORDERED_ACCESS_VIEW_DESC> {
     // SAFETY: a live resource.
     let r = unsafe { t.GetDesc() };
-    if !typeless(r.Format.0) {
+    let castable_32 = crate::present::is_castable_32(t);
+    let cast_32 = castable_32 && matches!(format.0, 41 | 42 | 43);
+    if !typeless(r.Format.0) && !(cast_32 && format != r.Format) {
         return None;
     }
     // (Unordered access: never sRGB, Nova's `fits`.)
     let mut d = D3D12_UNORDERED_ACCESS_VIEW_DESC {
-        Format: DXGI_FORMAT(nova_d3d12x::format::linear(view_format(format.0, r.Format.0).0 as u32) as i32),
+        Format: if cast_32 {
+            format
+        } else {
+            DXGI_FORMAT(nova_d3d12x::format::linear(view_format(format.0, r.Format.0, false).0 as u32) as i32)
+        },
         ..Default::default()
     };
     match (r.Dimension, r.DepthOrArraySize) {
@@ -2718,42 +3071,128 @@ unsafe fn null_sampler(device: &ID3D12Device, at: D3D12_CPU_DESCRIPTOR_HANDLE) {
     unsafe { device.CreateSampler(&d, at) };
 }
 
+/// Creates a null SRV matching `dim` (`1D`, `1DArray`, `2D`, `2DArray`, `2DMS`, `2DMSArray`, `3D`, `Cube`,
+/// `CubeArray`, `Buffer`; falls back to `2D` for unknown/none).
 /// SAFETY: a slot of ours.
-unsafe fn null_srv(device: &ID3D12Device, at: D3D12_CPU_DESCRIPTOR_HANDLE, buffer: bool) {
-    let d = D3D12_SHADER_RESOURCE_VIEW_DESC {
-        Format: if buffer { DXGI_FORMAT_R32_TYPELESS } else { DXGI_FORMAT_R8G8B8A8_UNORM },
-        ViewDimension: if buffer { D3D12_SRV_DIMENSION_BUFFER } else { D3D12_SRV_DIMENSION_TEXTURE2D },
+unsafe fn null_srv_for_dim(device: &ID3D12Device, at: D3D12_CPU_DESCRIPTOR_HANDLE, dim: Option<D3D12_SRV_DIMENSION>) {
+    let mut d = D3D12_SHADER_RESOURCE_VIEW_DESC {
+        Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+        ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2D,
         Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
-        Anonymous: if buffer {
-            D3D12_SHADER_RESOURCE_VIEW_DESC_0 { Buffer: D3D12_BUFFER_SRV { NumElements: 1, Flags: D3D12_BUFFER_SRV_FLAG_RAW, ..Default::default() } }
-        } else {
-            D3D12_SHADER_RESOURCE_VIEW_DESC_0 { Texture2D: D3D12_TEX2D_SRV { MipLevels: 1, ..Default::default() } }
+        Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+            Texture2D: D3D12_TEX2D_SRV { MipLevels: 1, ..Default::default() },
         },
     };
+    match dim {
+        Some(D3D12_SRV_DIMENSION_BUFFER) => {
+            d.Format = DXGI_FORMAT_R32_TYPELESS;
+            d.ViewDimension = D3D12_SRV_DIMENSION_BUFFER;
+            d.Anonymous = D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                Buffer: D3D12_BUFFER_SRV { NumElements: 1, Flags: D3D12_BUFFER_SRV_FLAG_RAW, ..Default::default() },
+            };
+        }
+        Some(D3D12_SRV_DIMENSION_TEXTURE1D) => {
+            d.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE1D;
+            d.Anonymous = D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                Texture1D: D3D12_TEX1D_SRV { MipLevels: 1, ..Default::default() },
+            };
+        }
+        Some(D3D12_SRV_DIMENSION_TEXTURE1DARRAY) => {
+            d.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE1DARRAY;
+            d.Anonymous = D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                Texture1DArray: D3D12_TEX1D_ARRAY_SRV { MipLevels: 1, ArraySize: 1, ..Default::default() },
+            };
+        }
+        Some(D3D12_SRV_DIMENSION_TEXTURE2DARRAY) => {
+            d.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2DARRAY;
+            d.Anonymous = D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                Texture2DArray: D3D12_TEX2D_ARRAY_SRV { MipLevels: 1, ArraySize: 1, ..Default::default() },
+            };
+        }
+        Some(D3D12_SRV_DIMENSION_TEXTURE2DMS) => {
+            d.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2DMS;
+            d.Anonymous = D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                Texture2DMS: D3D12_TEX2DMS_SRV::default(),
+            };
+        }
+        Some(D3D12_SRV_DIMENSION_TEXTURE2DMSARRAY) => {
+            d.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2DMSARRAY;
+            d.Anonymous = D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                Texture2DMSArray: D3D12_TEX2DMS_ARRAY_SRV { ArraySize: 1, ..Default::default() },
+            };
+        }
+        Some(D3D12_SRV_DIMENSION_TEXTURE3D) => {
+            d.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE3D;
+            d.Anonymous = D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                Texture3D: D3D12_TEX3D_SRV { MipLevels: 1, ..Default::default() },
+            };
+        }
+        Some(D3D12_SRV_DIMENSION_TEXTURECUBE) => {
+            d.ViewDimension = D3D12_SRV_DIMENSION_TEXTURECUBE;
+            d.Anonymous = D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                TextureCube: D3D12_TEXCUBE_SRV { MipLevels: 1, ..Default::default() },
+            };
+        }
+        Some(D3D12_SRV_DIMENSION_TEXTURECUBEARRAY) => {
+            d.ViewDimension = D3D12_SRV_DIMENSION_TEXTURECUBEARRAY;
+            d.Anonymous = D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                TextureCubeArray: D3D12_TEXCUBE_ARRAY_SRV { MipLevels: 1, NumCubes: 1, ..Default::default() },
+            };
+        }
+        _ => {}
+    }
     // SAFETY: as the caller says.
     unsafe { device.CreateShaderResourceView(None::<&ID3D12Resource>, Some(&raw const d), at) };
 }
 
 /// SAFETY: a slot of ours.
-unsafe fn null_uav(device: &ID3D12Device, at: D3D12_CPU_DESCRIPTOR_HANDLE, buffer: bool) {
+unsafe fn null_srv(device: &ID3D12Device, at: D3D12_CPU_DESCRIPTOR_HANDLE, buffer: bool) {
+    let dim = if buffer { D3D12_SRV_DIMENSION_BUFFER } else { D3D12_SRV_DIMENSION_TEXTURE2D };
+    // SAFETY: as the caller says.
+    unsafe { null_srv_for_dim(device, at, Some(dim)) };
+}
+
+/// Creates a null UAV matching `dim` (`Buffer`, `1D`, `1DArray`, `2D`, `2DArray`, `3D`; falls back to `2D`).
+/// SAFETY: a slot of ours.
+unsafe fn null_uav_for_dim(device: &ID3D12Device, at: D3D12_CPU_DESCRIPTOR_HANDLE, dim: Option<D3D12_UAV_DIMENSION>) {
     // Buffer null UAV: typed R32_UINT without FLAG_RAW (as Nova's descriptor/host.rs `null_for`).
     // A RAW (R32_TYPELESS + FLAG_RAW) null UAV hung NVIDIA GPUs when a shader opened it as RWTypedBuffer
     // (CS_MultOperation 339ca8f4 / CS_AddOperation a507a5c3, kinds=uuuu).
-    let d = if buffer {
-        D3D12_UNORDERED_ACCESS_VIEW_DESC {
-            Format: DXGI_FORMAT_R32_UINT,
-            ViewDimension: D3D12_UAV_DIMENSION_BUFFER,
-            ..Default::default()
-        }
-    } else {
-        D3D12_UNORDERED_ACCESS_VIEW_DESC {
-            Format: DXGI_FORMAT_R32_UINT,
-            ViewDimension: D3D12_UAV_DIMENSION_TEXTURE2D,
-            ..Default::default()
-        }
+    let mut d = D3D12_UNORDERED_ACCESS_VIEW_DESC {
+        Format: DXGI_FORMAT_R32_UINT,
+        ViewDimension: D3D12_UAV_DIMENSION_TEXTURE2D,
+        ..Default::default()
     };
+    match dim {
+        Some(D3D12_UAV_DIMENSION_BUFFER) => {
+            d.ViewDimension = D3D12_UAV_DIMENSION_BUFFER;
+        }
+        Some(D3D12_UAV_DIMENSION_TEXTURE1D) => {
+            d.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE1D;
+        }
+        Some(D3D12_UAV_DIMENSION_TEXTURE1DARRAY) => {
+            d.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE1DARRAY;
+            d.Anonymous.Texture1DArray = D3D12_TEX1D_ARRAY_UAV { ArraySize: 1, ..Default::default() };
+        }
+        Some(D3D12_UAV_DIMENSION_TEXTURE2DARRAY) => {
+            d.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2DARRAY;
+            d.Anonymous.Texture2DArray = D3D12_TEX2D_ARRAY_UAV { ArraySize: 1, ..Default::default() };
+        }
+        Some(D3D12_UAV_DIMENSION_TEXTURE3D) => {
+            d.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE3D;
+            d.Anonymous.Texture3D = D3D12_TEX3D_UAV { WSize: u32::MAX, ..Default::default() };
+        }
+        _ => {}
+    }
     // SAFETY: as the caller says.
     unsafe { device.CreateUnorderedAccessView(None::<&ID3D12Resource>, None::<&ID3D12Resource>, Some(&raw const d), at) };
+}
+
+/// SAFETY: a slot of ours.
+unsafe fn null_uav(device: &ID3D12Device, at: D3D12_CPU_DESCRIPTOR_HANDLE, buffer: bool) {
+    let dim = if buffer { D3D12_UAV_DIMENSION_BUFFER } else { D3D12_UAV_DIMENSION_TEXTURE2D };
+    // SAFETY: as the caller says.
+    unsafe { null_uav_for_dim(device, at, Some(dim)) };
 }
 
 /// The title wrote a view at `title_handle`.
@@ -2800,7 +3239,8 @@ pub fn written(title_handle: u64, v: &View) {
     let w = stride_word(v);
     let mut host_tex: Option<(ID3D12Resource, bool)> = None;
     let mut ring_refresh: Option<RingRefresh> = None;
-    let made = make(&g.device, v, shadow, &mut host_tex, &mut ring_refresh);
+    let mut host_tlas: Option<(u64, Option<ID3D12Resource>)> = None;
+    let made = make(&g.device, v, shadow, &mut host_tex, &mut ring_refresh, &mut host_tlas);
     // The first view after which the device is gone, said once (the views of the title removed it,
     // earlier run): then no more views.
     // SAFETY: a plain query.
@@ -2837,6 +3277,7 @@ pub fn written(title_handle: u64, v: &View) {
             hm.set_stride(index, w);
             hm.set_cb(index, ring_cb);
             hm.set_tex(index, host_tex);
+            hm.set_tlas(index, host_tlas);
             if let Some(e) = hm.kinds.get_mut(index as usize) {
                 *e = k;
             }
@@ -2905,7 +3346,7 @@ pub fn nullify_placed_addrs(addrs: &std::collections::HashSet<u64>) {
             }
             // Also clear any cached dynamic-ring relocations so evicted slots are not reused from the ring.
             if has_vis {
-                h.dyn_ring.lock().unwrap_or_else(|e| e.into_inner()).cache.clear();
+                h.dyn_ring.write().unwrap_or_else(|e| e.into_inner()).cache.clear();
             }
         }
     });
@@ -2930,7 +3371,7 @@ pub fn copied(dst: u64, src: u64, count: u32) {
     };
     // Zero-alloc fast path for single-slot copies (the most frequent case).
     if count == 1 {
-        let Some((d_shadow, s_shadow, d_vis, kind, word, kind_b, addr, cb, tex)) = with_read(|all| {
+        let Some((d_shadow, s_shadow, d_vis, kind, word, kind_b, addr, cb, tex, tlas)) = with_read(|all| {
             let (d, s) = (all.get(&(dh as usize))?, all.get(&(sh as usize))?);
             if d.kind != s.kind {
                 return None;
@@ -2947,7 +3388,12 @@ pub fn copied(dst: u64, src: u64, count: u32) {
             let addr = s.addrs.get(si as usize).copied().unwrap_or(0);
             let cb = if s.has_cb(si) { s.cbs.get(&si).copied() } else { None };
             let tex = if s.has_tex(si) { s.textures.get(&si).cloned() } else { None };
-            Some((d_shadow, s_shadow, d_vis, d.kind, word, kind_b, addr, cb, tex))
+            let tlas = if !s.tlas_slots.is_empty() {
+                s.tlas_slots.get(&si).map(|&va| (va, s.tlas_kept.get(&si).cloned()))
+            } else {
+                None
+            };
+            Some((d_shadow, s_shadow, d_vis, d.kind, word, kind_b, addr, cb, tex, tlas))
         }) else {
             return;
         };
@@ -2972,13 +3418,14 @@ pub fn copied(dst: u64, src: u64, count: u32) {
                 }
                 dm.set_cb(di, cb);
                 dm.set_tex(di, tex);
+                dm.set_tlas(di, tlas);
             }
         });
         return;
     }
     // Read handles and source metadata under `HEAPS.read()`, run D3D12 `CopyDescriptorsSimple` OUTSIDE the lock,
     // and only take `HEAPS.write()` briefly to update destination metadata!
-    let Some((d_shadow, s_shadow, d_vis, kind, n, vis_n, words, kinds, addrs, cbs, texs)) = with_read(|all| {
+    let Some((d_shadow, s_shadow, d_vis, kind, n, vis_n, words, kinds, addrs, cbs, texs, tlass)) = with_read(|all| {
         let (d, s) = (all.get(&(dh as usize))?, all.get(&(sh as usize))?);
         if d.kind != s.kind {
             return None;
@@ -3002,7 +3449,12 @@ pub fn copied(dst: u64, src: u64, count: u32) {
         let addrs: Vec<u64> = (0..n).map(|k| s.addrs.get((si + k) as usize).copied().unwrap_or(0)).collect();
         let cbs: Vec<Option<RingRefresh>> = (0..n).map(|k| if s.has_cb(si + k) { s.cbs.get(&(si + k)).copied() } else { None }).collect();
         let texs: Vec<Option<(ID3D12Resource, bool)>> = (0..n).map(|k| if s.has_tex(si + k) { s.textures.get(&(si + k)).cloned() } else { None }).collect();
-        Some((d_shadow, s_shadow, d_vis, d.kind, n, vis_n, words, kinds, addrs, cbs, texs))
+        let tlass: Vec<Option<(u64, Option<ID3D12Resource>)>> = if !s.tlas_slots.is_empty() {
+            (0..n).map(|k| s.tlas_slots.get(&(si + k)).map(|&va| (va, s.tlas_kept.get(&(si + k)).cloned()))).collect()
+        } else {
+            Vec::new()
+        };
+        Some((d_shadow, s_shadow, d_vis, d.kind, n, vis_n, words, kinds, addrs, cbs, texs, tlass))
     }) else {
         return;
     };
@@ -3039,6 +3491,79 @@ pub fn copied(dst: u64, src: u64, count: u32) {
             for (k, t) in texs.into_iter().enumerate() {
                 dm.set_tex(di + k as u32, t);
             }
+            if !tlass.is_empty() {
+                for (k, t) in tlass.into_iter().enumerate() {
+                    dm.set_tlas(di + k as u32, t);
+                }
+            } else if !dm.tlas_slots.is_empty() {
+                for k in 0..n {
+                    dm.set_tlas(di + k, None);
+                }
+            }
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sanitize_component_mapping_preserves_valid_and_falls_back_on_invalid() {
+        assert_eq!(
+            sanitize_component_mapping(D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING),
+            D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING
+        );
+        // Custom RRR1 swizzle: (0, 0, 0, 5) | (1 << 12) = 0x1A00.
+        let rrr1 = (5 << 9) | 0x1000;
+        assert_eq!(sanitize_component_mapping(rrr1), rrr1);
+        // Zero / missing always-set bit / invalid lane (6 or 7) / high bits -> default.
+        assert_eq!(sanitize_component_mapping(0), D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING);
+        assert_eq!(sanitize_component_mapping(0x0688), D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING);
+        assert_eq!(sanitize_component_mapping(0x1006), D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING);
+        assert_eq!(sanitize_component_mapping(0x3688), D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING);
+    }
+
+    #[test]
+    fn decode_sampler_x_sanitizes_lods_aniso_and_comparison() {
+        let mut raw = [0u8; 108];
+        // Non-aniso point filter (mag=0, min=0, mip=2) with raw max_aniso=8 and non-comparison cmp=8 (ALWAYS).
+        raw[12..16].copy_from_slice(&2u32.to_le_bytes());
+        raw[36..40].copy_from_slice(&f32::NAN.to_le_bytes());
+        raw[40..44].copy_from_slice(&f32::INFINITY.to_le_bytes());
+        raw[44..48].copy_from_slice(&f32::NEG_INFINITY.to_le_bytes());
+        raw[52..56].copy_from_slice(&8u32.to_le_bytes());
+        raw[64..68].copy_from_slice(&8u32.to_le_bytes());
+        let d = decode_sampler_x(&raw);
+        assert_eq!(d.MinLOD, 0.0);
+        assert_eq!(d.MaxLOD, f32::MAX);
+        assert_eq!(d.MipLODBias, 0.0);
+        assert_eq!(d.MaxAnisotropy, 1);
+        assert_eq!(d.ComparisonFunc, D3D12_COMPARISON_FUNC_NEVER);
+
+        // Comparison filter (cmp = 4 = LESS_EQUAL) with aniso (mag=2, max_aniso=4) and finite bias > 15.99.
+        raw[4..8].copy_from_slice(&2u32.to_le_bytes());
+        raw[36..40].copy_from_slice(&1.0f32.to_le_bytes());
+        raw[40..44].copy_from_slice(&f32::NEG_INFINITY.to_le_bytes());
+        raw[44..48].copy_from_slice(&20.0f32.to_le_bytes());
+        raw[52..56].copy_from_slice(&4u32.to_le_bytes());
+        raw[64..68].copy_from_slice(&4u32.to_le_bytes());
+        let d2 = decode_sampler_x(&raw);
+        assert_eq!(d2.MinLOD, 1.0);
+        assert_eq!(d2.MaxLOD, 1.0);
+        assert_eq!(d2.MipLODBias, 15.99);
+        assert_eq!(d2.MaxAnisotropy, 4);
+        assert_eq!(d2.ComparisonFunc, D3D12_COMPARISON_FUNC_LESS_EQUAL);
+    }
+
+    #[test]
+    fn view_format_preserves_r9g9b9e5_and_r32_when_castable_32() {
+        // R9G9B9E5_SHAREDEXP (67) on R32_TYPELESS (39) / R32_UINT (42) when castable_32 is true.
+        assert_eq!(view_format(67, 39, true), DXGI_FORMAT(67));
+        assert_eq!(view_format(67, 42, true), DXGI_FORMAT(67));
+        // Without castable_32, R9G9B9E5 on R32_TYPELESS falls back to R32_FLOAT (41).
+        assert_eq!(view_format(67, 39, false), DXGI_FORMAT(41));
+        // R32_UINT (42) on R9G9B9E5_SHAREDEXP (67) when castable_32 is true.
+        assert_eq!(view_format(42, 67, true), DXGI_FORMAT(42));
+    }
 }

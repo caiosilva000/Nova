@@ -278,7 +278,9 @@ fn evict_on() -> bool {
 
 fn vram_evict_on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| !std::env::var("NOVA_VRAM_EVICT").is_ok_and(|v| v == "0"))
+    // Default OFF: opt-in (`NOVA_VRAM_EVICT=1`) for 8 GiB cards so 16 GiB cards never stall the GPU
+    // with `g.wait_for` or permanently black-out cutscene textures by nullifying staging descriptors.
+    *ON.get_or_init(|| std::env::var("NOVA_VRAM_EVICT").is_ok_and(|v| v == "1"))
 }
 
 pub fn live_stats() -> (u64, u64) {
@@ -1103,6 +1105,7 @@ fn layout_of(d: &ResourceDesc) -> Option<Texture> {
         0 if d.flags & RENDER_TARGET != 0 => Swizzle::SW_64KB_R_X,
         0 => Swizzle::SW_4KB_S,
         1 => Swizzle::LINEAR,
+        2 | 3 if dimension != Dimension::Tex1d && d.flags & DEPTH == 0 => Swizzle::SW_64KB_S,
         l if l & !0xff == 0x100 => Swizzle(l & 0xff),
         _ => return None,
     };
@@ -1127,12 +1130,14 @@ fn family(f: u32) -> u32 {
         5..=8 => 5,
         9..=14 => 9,
         15..=18 => 15,
+        19..=22 => 19,
         23..=26 => 23,
         27..=32 => 27,
         33..=38 => 33,
-        39 | 41..=43 => 39,
+        39..=43 => 39,
+        44..=47 => 44,
         48..=52 => 48,
-        53 | 54 | 56..=59 => 53,
+        53..=59 => 53,
         60..=64 => 60,
         70..=72 => 70,
         73..=75 => 73,
@@ -1482,18 +1487,23 @@ fn rendered_at(address: u64, d: &ResourceDesc, create_if_missing: bool) -> Optio
         let rd = unsafe { (*(r as nova_d3d12x::object::This).cast::<nova_d3d12x::resource::Resource>()).desc };
         // (No flags test: the title's own resource descriptions do not carry D3D12's render target / depth / UAV
         // bits where Nova reads them, and with the test no placed view found its host texture, run-20261201-025905.)
+        let rd_fam = family(nova_d3d12x::format::pc_format(rd.format));
+        let same_fam = rd_fam == want_fam;
+        let cast_32 = (want_fam == 67 && rd_fam == 39) || (want_fam == 39 && rd_fam == 67);
         if rd.dimension == d.dimension
             && rd.width == d.width
             && rd.height == d.height
-            && family(nova_d3d12x::format::pc_format(rd.format)) == want_fam
+            && (same_fam || cast_32)
         {
             let got = if create_if_missing || (rd.flags & 0x7 != 0) {
                 crate::present::texture_of(r as nova_d3d12x::object::This)
             } else {
                 crate::present::existing_texture_of(r as nova_d3d12x::object::This)
             };
-            if got.is_some() {
-                return got;
+            if let Some(tex) = got
+                && (same_fam || crate::present::is_castable_32(&tex))
+            {
+                return Some(tex);
             }
         }
     }
@@ -1503,10 +1513,11 @@ fn rendered_at(address: u64, d: &ResourceDesc, create_if_missing: bool) -> Optio
 /// The format a view of host texture `host` (its format) takes for the title's `named`: a typeless texture takes the
 /// title's if of its family, else the family's typed one; a typed texture only its own.
 fn view_of(named: u32, host: u32, castable_32: bool) -> u32 {
-    let named = nova_d3d12x::format::target_format(nova_d3d12x::format::pc_format(named));
-    if castable_32 && matches!(named, 41 | 42 | 43 | 67) {
-        return named;
+    let pc = nova_d3d12x::format::pc_format(named);
+    if castable_32 && matches!(pc, 41 | 42 | 43 | 67) {
+        return pc;
     }
+    let named = nova_d3d12x::format::target_format(pc);
     if typed(host) != host || family(host) == host && typed(host) != host {
         // typeless
         if named != 0 && family(named) == host { named } else { typed(host) }
@@ -1585,7 +1596,7 @@ pub fn alias_view(
     unsafe {
         if unordered {
             let (uav_tex, uav_fmt) = if td.Flags.0 & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS.0 != 0 {
-                (out.clone(), nova_d3d12x::format::linear(view_of(named, host, false)))
+                (out.clone(), nova_d3d12x::format::linear(view_of(named, host, crate::present::is_castable_32(&out) && named != 67)))
             } else if td.Flags.0 & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL.0 != 0
                 && let Some((f, plane)) = nova_d3d12x::format::depth_srv_of(host, named)
                 && let Some(c) = crate::twin::colour_for(device, &out, plane == 1)
@@ -1598,9 +1609,10 @@ pub fn alias_view(
                 // descriptor.rs:1906-1913 already does for the descriptor path.
                 // `c` is live: `colour_for` just made it or looked it up.
                 let uav_fmt = match c.GetDesc().Format {
-                    DXGI_FORMAT_R8_TYPELESS => 62, // R8_UINT, the stencil twin's UAV form
+                    DXGI_FORMAT_R8_TYPELESS => 62,  // R8_UINT, the stencil twin's UAV form
                     DXGI_FORMAT_R32_TYPELESS => 41, // R32_FLOAT, the depth-plane / R32 twin's
-                    _ => f, // R16_TYPELESS twin: `f` is 56 (R16_UNORM), already a valid UAV format
+                    DXGI_FORMAT_R16_TYPELESS => if named == 57 { 57 } else { 56 }, // R16_UINT or R16_UNORM
+                    _ => f,
                 };
                 (c, uav_fmt)
             } else {
@@ -3414,5 +3426,13 @@ mod tests {
         assert!(should_run_throttled(&last, 251, TEX_WATCH_INTERVAL_MS));
         assert!(!should_run_throttled(&last, 500, TEX_WATCH_INTERVAL_MS));
         assert!(should_run_throttled(&last, 501, TEX_WATCH_INTERVAL_MS));
+    }
+
+    #[test]
+    fn view_of_preserves_r9g9b9e5_and_r32_when_castable_32() {
+        assert_eq!(view_of(67, 39, true), 67);
+        assert_eq!(view_of(67, 42, true), 67);
+        assert_eq!(view_of(67, 39, false), 41);
+        assert_eq!(view_of(42, 67, true), 42);
     }
 }

@@ -127,6 +127,19 @@ pub const SETTINGS: &[SettingDef] = &[
         default_value: "1",
         live: false,
     },
+    SettingDef {
+        key: "NOVA_LANG",
+        label: "LANGUAGE",
+        values: &[
+            ("en", "English"),
+            ("pt", "Português"),
+            ("es", "Español"),
+            ("ru", "Русский"),
+            ("zh", "中文"),
+        ],
+        default_value: "en",
+        live: true,
+    },
 ];
 
 /// Returns `%LOCALAPPDATA%\Nova\nova-settings.txt` when `LOCALAPPDATA` is set.
@@ -200,7 +213,27 @@ pub fn vsync_interval() -> Option<u32> {
 fn apply_live_setting(key: &str, val: &str) {
     if key == "NOVA_VSYNC" {
         VSYNC_OVERRIDE.store(if val == "0" { 1 } else { 2 }, Ordering::Relaxed);
+    } else if key == "NOVA_LANG" {
+        crate::i18n::set(crate::i18n::Lang::parse(val));
     }
+}
+
+/// Persists `NOVA_LANG` to `nova-settings.txt` without disturbing other saved settings.
+#[cfg(windows)]
+pub(crate) fn persist_lang(lang: crate::i18n::Lang) {
+    let code = lang.code();
+    // SAFETY: updated on the present thread during splash/UI interaction.
+    unsafe { std::env::set_var("NOVA_LANG", code) };
+    let Some(path) = settings_path() else {
+        return;
+    };
+    let mut entries = load_settings_from(&path);
+    if let Some(existing) = entries.iter_mut().find(|(k, _)| k == "NOVA_LANG") {
+        existing.1 = code.to_owned();
+    } else {
+        entries.push(("NOVA_LANG".to_owned(), code.to_owned()));
+    }
+    let _ = save_settings_to(&path, &entries);
 }
 
 /// Loads `%LOCALAPPDATA%\Nova\nova-settings.txt` once at startup and applies any key
@@ -281,10 +314,14 @@ impl MenuState {
         let values: Vec<String> = SETTINGS
             .iter()
             .map(|def| {
-                std::env::var(def.key)
-                    .ok()
-                    .map(|v| v.trim().to_owned())
-                    .unwrap_or_else(|| def.default_value.to_owned())
+                if def.key == "NOVA_LANG" {
+                    crate::i18n::current().code().to_owned()
+                } else {
+                    std::env::var(def.key)
+                        .ok()
+                        .map(|v| v.trim().to_owned())
+                        .unwrap_or_else(|| def.default_value.to_owned())
+                }
             })
             .collect();
         Self::from_values(values)
@@ -293,13 +330,14 @@ impl MenuState {
     pub fn display_value(&self, idx: usize) -> String {
         let def = &SETTINGS[idx];
         let val = self.values[idx].as_str();
-        if let Some((_, label)) = def.values.iter().find(|(v, _)| *v == val) {
+        let fallback = if let Some((_, label)) = def.values.iter().find(|(v, _)| *v == val) {
             (*label).to_owned()
         } else if val.is_empty() {
             "AUTO".to_owned()
         } else {
             val.to_ascii_uppercase()
-        }
+        };
+        crate::i18n::value_label(crate::i18n::current(), def.key, val, &fallback)
     }
 
     pub fn is_modified(&self, idx: usize) -> bool {
@@ -315,10 +353,17 @@ impl MenuState {
         let cur = def.values.iter().position(|(v, _)| *v == self.values[idx]).unwrap_or(0);
         let next = ((cur as isize + delta).rem_euclid(len as isize)) as usize;
         self.values[idx] = def.values[next].0.to_owned();
+        if def.key == "NOVA_LANG" {
+            crate::i18n::set(crate::i18n::Lang::parse(def.values[next].0));
+        }
+        let lang = crate::i18n::current();
+        let loc = crate::i18n::osd(lang);
+        let label = crate::i18n::setting_label(lang, def.key, def.label);
+        let val_label = crate::i18n::value_label(lang, def.key, def.values[next].0, def.values[next].1);
         self.status = if def.live {
-            format!("{}: {} (LIVE)", def.label, def.values[next].1)
+            format!("{label}: {val_label} ({})", loc.status_live_tag)
         } else {
-            format!("{}: {} (SAVED, RESTART)", def.label, def.values[next].1)
+            format!("{label}: {val_label} ({})", loc.status_restart_tag)
         };
         self.dirty = true;
         MenuEvent::Changed { index: idx, live: def.live }
@@ -354,14 +399,14 @@ impl MenuState {
                 if self.selected < SETTINGS.len() {
                     self.step_setting(self.selected, 1)
                 } else if self.selected == ACTION_SAVE {
-                    self.status = "SAVED TO NOVA-SETTINGS.TXT".to_owned();
+                    self.status = crate::i18n::osd(crate::i18n::current()).status_saved.to_owned();
                     self.dirty = true;
                     MenuEvent::SaveRequested
                 } else {
                     for (i, def) in SETTINGS.iter().enumerate() {
                         self.values[i] = def.default_value.to_owned();
                     }
-                    self.status = "RESET TO DEFAULTS".to_owned();
+                    self.status = crate::i18n::osd(crate::i18n::current()).status_reset.to_owned();
                     self.dirty = true;
                     MenuEvent::ResetRequested
                 }
@@ -662,10 +707,74 @@ mod win {
 
     const STATS_W: u32 = 768;
     const STATS_H: u32 = 54;
-    const MENU_W: u32 = 640;
-    const MENU_H: u32 = 384;
+    const MENU_W: u32 = 680;
+    const MENU_H: u32 = 440;
     const UPLOAD_SLOTS: usize = 3;
     const STATS_PERIOD: Duration = Duration::from_millis(250);
+
+    #[repr(C)]
+    struct BitmapInfoHeader {
+        bi_size: u32,
+        bi_width: i32,
+        bi_height: i32,
+        bi_planes: u16,
+        bi_bit_count: u16,
+        bi_compression: u32,
+        bi_size_image: u32,
+        bi_x_pels_per_meter: i32,
+        bi_y_pels_per_meter: i32,
+        bi_clr_used: u32,
+        bi_clr_important: u32,
+    }
+
+    #[repr(C)]
+    struct BitmapInfo {
+        header: BitmapInfoHeader,
+        colors: [u32; 1],
+    }
+
+    #[repr(C)]
+    struct Size {
+        cx: i32,
+        cy: i32,
+    }
+
+    #[link(name = "gdi32")]
+    unsafe extern "system" {
+        fn CreateCompatibleDC(hdc: *mut c_void) -> *mut c_void;
+        fn DeleteDC(hdc: *mut c_void) -> i32;
+        fn CreateDIBSection(
+            hdc: *mut c_void,
+            pbmi: *const BitmapInfo,
+            usage: u32,
+            ppv_bits: *mut *mut c_void,
+            hsection: *mut c_void,
+            offset: u32,
+        ) -> *mut c_void;
+        fn SelectObject(hdc: *mut c_void, h: *mut c_void) -> *mut c_void;
+        fn DeleteObject(ho: *mut c_void) -> i32;
+        fn CreateFontW(
+            height: i32,
+            width: i32,
+            escapement: i32,
+            orientation: i32,
+            weight: i32,
+            italic: u32,
+            underline: u32,
+            strikeout: u32,
+            charset: u32,
+            out_prec: u32,
+            clip_prec: u32,
+            quality: u32,
+            pitch_family: u32,
+            face: *const u16,
+        ) -> *mut c_void;
+        fn SetBkMode(hdc: *mut c_void, mode: i32) -> i32;
+        fn SetTextColor(hdc: *mut c_void, color: u32) -> u32;
+        fn TextOutW(hdc: *mut c_void, x: i32, y: i32, s: *const u16, len: i32) -> i32;
+        fn GetTextExtentPoint32W(hdc: *mut c_void, s: *const u16, len: i32, size: *mut Size) -> i32;
+        fn GdiFlush() -> i32;
+    }
 
     const VK_RETURN: i32 = 0x0D;
     const VK_ESCAPE: i32 = 0x1B;
@@ -911,6 +1020,210 @@ mod win {
         }
     }
 
+    /// Lazy-initialised Win32 GDI DIB surface for the F1 settings menu, enabling anti-aliased
+    /// Unicode rendering (Latin accents, Cyrillic, Simplified Chinese) with zero allocation while
+    /// the F1 menu is closed.
+    struct MenuGdiCanvas {
+        hdc: *mut c_void,
+        hbmp: *mut c_void,
+        old_bmp: *mut c_void,
+        bits: *mut u8,
+        font_title: *mut c_void,
+        font_body: *mut c_void,
+        font_small: *mut c_void,
+    }
+
+    // SAFETY: accessed only under the single `OSD` mutex on the present thread.
+    unsafe impl Send for MenuGdiCanvas {}
+
+    impl MenuGdiCanvas {
+        fn new() -> Option<Self> {
+            // SAFETY: Win32 GDI calls with validated handles and properly sized structs.
+            unsafe {
+                let hdc = CreateCompatibleDC(std::ptr::null_mut());
+                if hdc.is_null() {
+                    return None;
+                }
+                let bmi = BitmapInfo {
+                    header: BitmapInfoHeader {
+                        bi_size: size_of::<BitmapInfoHeader>() as u32,
+                        bi_width: MENU_W as i32,
+                        bi_height: -(MENU_H as i32), // top-down BGRA
+                        bi_planes: 1,
+                        bi_bit_count: 32,
+                        bi_compression: 0, // BI_RGB
+                        bi_size_image: MENU_W * MENU_H * 4,
+                        bi_x_pels_per_meter: 0,
+                        bi_y_pels_per_meter: 0,
+                        bi_clr_used: 0,
+                        bi_clr_important: 0,
+                    },
+                    colors: [0],
+                };
+                let mut bits: *mut c_void = std::ptr::null_mut();
+                let hbmp = CreateDIBSection(hdc, &bmi, 0, &mut bits, std::ptr::null_mut(), 0);
+                if hbmp.is_null() || bits.is_null() {
+                    DeleteDC(hdc);
+                    return None;
+                }
+                let old_bmp = SelectObject(hdc, hbmp);
+                SetBkMode(hdc, 1); // TRANSPARENT
+
+                let make_font = |face: &str, px: i32, weight: i32| -> *mut c_void {
+                    let wide: Vec<u16> = face.encode_utf16().chain(std::iter::once(0)).collect();
+                    CreateFontW(
+                        -px,
+                        0,
+                        0,
+                        0,
+                        weight,
+                        0,
+                        0,
+                        0,
+                        1, // DEFAULT_CHARSET
+                        0,
+                        0,
+                        4, // ANTIALIASED_QUALITY
+                        0,
+                        wide.as_ptr(),
+                    )
+                };
+
+                Some(Self {
+                    hdc,
+                    hbmp,
+                    old_bmp,
+                    bits: bits.cast::<u8>(),
+                    font_title: make_font("Segoe UI", 21, 700),
+                    font_body: make_font("Segoe UI", 18, 600),
+                    font_small: make_font("Segoe UI", 15, 400),
+                })
+            }
+        }
+
+        fn pixels_mut(&mut self) -> &mut [u8] {
+            // SAFETY: valid DIB allocation of `MENU_W * MENU_H * 4` bytes.
+            unsafe { std::slice::from_raw_parts_mut(self.bits, (MENU_W * MENU_H * 4) as usize) }
+        }
+
+        fn clear(&mut self, c: Rgb) {
+            let px = [c.2, c.1, c.0, 0xFF];
+            for chunk in self.pixels_mut().chunks_exact_mut(4) {
+                chunk.copy_from_slice(&px);
+            }
+        }
+
+        fn fill_rect(&mut self, x: u32, y: u32, w: u32, h: u32, c: Rgb) {
+            let x0 = x.min(MENU_W);
+            let y0 = y.min(MENU_H);
+            let x1 = x.saturating_add(w).min(MENU_W);
+            let y1 = y.saturating_add(h).min(MENU_H);
+            if x0 >= x1 || y0 >= y1 {
+                return;
+            }
+            let px = [c.2, c.1, c.0, 0xFF];
+            let stride = (MENU_W * 4) as usize;
+            let buf = self.pixels_mut();
+            for yy in y0..y1 {
+                let row = (yy as usize) * stride;
+                for xx in x0..x1 {
+                    let at = row + (xx as usize) * 4;
+                    buf[at..at + 4].copy_from_slice(&px);
+                }
+            }
+        }
+
+        fn stroke_border(&mut self, t: u32, c: Rgb) {
+            let t = t.max(1);
+            self.fill_rect(0, 0, MENU_W, t, c);
+            self.fill_rect(0, MENU_H.saturating_sub(t), MENU_W, t, c);
+            self.fill_rect(0, 0, t, MENU_H, c);
+            self.fill_rect(MENU_W.saturating_sub(t), 0, t, MENU_H, c);
+        }
+
+        fn top_gradient_bar(&mut self, bar_h: u32, left: Rgb, right: Rgb) {
+            let h = bar_h.min(MENU_H);
+            let w = MENU_W.max(1);
+            let span = (w - 1).max(1) as f32;
+            let buf = self.pixels_mut();
+            for x in 0..w {
+                let t = x as f32 / span;
+                let r = (f32::from(left.0) + (f32::from(right.0) - f32::from(left.0)) * t).round() as u8;
+                let g = (f32::from(left.1) + (f32::from(right.1) - f32::from(left.1)) * t).round() as u8;
+                let b = (f32::from(left.2) + (f32::from(right.2) - f32::from(left.2)) * t).round() as u8;
+                let px = [b, g, r, 0xFF];
+                for y in 0..h {
+                    let at = ((y as usize) * (w as usize) + (x as usize)) * 4;
+                    buf[at..at + 4].copy_from_slice(&px);
+                }
+            }
+        }
+
+        fn text(&mut self, font: *mut c_void, x: i32, y: i32, s: &str, c: Rgb) {
+            let wide: Vec<u16> = s.encode_utf16().collect();
+            if wide.is_empty() {
+                return;
+            }
+            let to_colorref = |rgb: Rgb| (rgb.0 as u32) | ((rgb.1 as u32) << 8) | ((rgb.2 as u32) << 16);
+            // SAFETY: valid GDI DC, font handle, and UTF-16 slice.
+            unsafe {
+                let old = SelectObject(self.hdc, font);
+                SetTextColor(self.hdc, to_colorref(theme::SHADOW));
+                TextOutW(self.hdc, x + 1, y + 1, wide.as_ptr(), wide.len() as i32);
+                SetTextColor(self.hdc, to_colorref(c));
+                TextOutW(self.hdc, x, y, wide.as_ptr(), wide.len() as i32);
+                SelectObject(self.hdc, old);
+            }
+        }
+
+        fn text_right(&mut self, font: *mut c_void, right_x: i32, y: i32, s: &str, c: Rgb) {
+            let wide: Vec<u16> = s.encode_utf16().collect();
+            if wide.is_empty() {
+                return;
+            }
+            let mut sz = Size { cx: 0, cy: 0 };
+            // SAFETY: valid GDI DC, font handle, and UTF-16 slice.
+            unsafe {
+                let old = SelectObject(self.hdc, font);
+                let _ = GetTextExtentPoint32W(self.hdc, wide.as_ptr(), wide.len() as i32, &mut sz);
+                SelectObject(self.hdc, old);
+            }
+            self.text(font, right_x - sz.cx, y, s, c);
+        }
+
+        fn to_pixel_canvas(&mut self) -> PixelCanvas {
+            // SAFETY: flush pending GDI drawing before reading DIB section pixels.
+            unsafe {
+                GdiFlush();
+            }
+            let mut out = PixelCanvas::new(MENU_W, MENU_H);
+            let src = self.pixels_mut();
+            for (d, s) in out.rgba.chunks_exact_mut(4).zip(src.chunks_exact(4)) {
+                d[0] = s[2];
+                d[1] = s[1];
+                d[2] = s[0];
+                d[3] = 0xFF;
+            }
+            out
+        }
+    }
+
+    impl Drop for MenuGdiCanvas {
+        fn drop(&mut self) {
+            // SAFETY: restoring and freeing GDI handles owned exclusively by `MenuGdiCanvas`.
+            unsafe {
+                SelectObject(self.hdc, self.old_bmp);
+                for f in [self.font_title, self.font_body, self.font_small] {
+                    if !f.is_null() {
+                        DeleteObject(f);
+                    }
+                }
+                DeleteObject(self.hbmp);
+                DeleteDC(self.hdc);
+            }
+        }
+    }
+
     struct OsdRuntime {
         stats: StatsSampler,
         stats_buf: Option<OverlayBuffer>,
@@ -918,6 +1231,8 @@ mod win {
         menu: MenuState,
         menu_buf: Option<OverlayBuffer>,
         menu_failed: bool,
+        menu_gdi: Option<MenuGdiCanvas>,
+        menu_gdi_failed: bool,
     }
 
     impl OsdRuntime {
@@ -929,6 +1244,8 @@ mod win {
                 menu: MenuState::from_env(),
                 menu_buf: None,
                 menu_failed: false,
+                menu_gdi: None,
+                menu_gdi_failed: false,
             }
         }
     }
@@ -943,6 +1260,70 @@ mod win {
         c.draw_text(12, 10, line1, 2, theme::CYAN);
         c.draw_text(12, 30, line2, 2, theme::TEXT);
         c
+    }
+
+    fn render_menu_gdi(c: &mut MenuGdiCanvas, menu: &MenuState) {
+        let lang = crate::i18n::current();
+        let loc = crate::i18n::osd(lang);
+
+        c.clear(theme::BG);
+        c.stroke_border(2, theme::BORDER);
+        c.top_gradient_bar(3, theme::PINK, theme::CYAN);
+
+        c.text(c.font_title, 18, 10, loc.title, theme::CYAN);
+        c.text_right(c.font_small, MENU_W as i32 - 18, 14, loc.close_hint, theme::MUTED);
+        c.fill_rect(14, 38, MENU_W - 28, 2, theme::DIVIDER);
+
+        let mut y = 48u32;
+        for (i, def) in SETTINGS.iter().enumerate() {
+            let sel = menu.selected == i;
+            if sel {
+                c.fill_rect(10, y.saturating_sub(3), MENU_W - 20, 24, theme::ROW_HI);
+                c.fill_rect(10, y.saturating_sub(3), 4, 24, theme::PINK);
+            }
+            let prefix = if sel { "> " } else { "  " };
+            let mark = if menu.is_modified(i) { "*" } else { "" };
+            let name = crate::i18n::setting_label(lang, def.key, def.label);
+            let label = format!("{prefix}{name}{mark}");
+            let label_col = if sel { theme::TEXT } else { theme::LABEL };
+            c.text(c.font_body, 18, y as i32, &label, label_col);
+
+            let val_str = format!("< {} >", menu.display_value(i));
+            let val_col = if def.live {
+                theme::MINT
+            } else if menu.is_modified(i) {
+                theme::AMBER
+            } else if sel {
+                theme::CYAN
+            } else {
+                theme::TEXT
+            };
+            c.text_right(c.font_body, MENU_W as i32 - 18, y as i32, &val_str, val_col);
+            y += 26;
+        }
+
+        y += 4;
+        c.fill_rect(14, y, MENU_W - 28, 2, theme::DIVIDER);
+        y += 8;
+
+        let actions = [(ACTION_SAVE, loc.action_save), (ACTION_RESET, loc.action_reset)];
+        for (idx, title) in actions {
+            let sel = menu.selected == idx;
+            if sel {
+                c.fill_rect(10, y.saturating_sub(3), MENU_W - 20, 24, theme::ROW_HI);
+                c.fill_rect(10, y.saturating_sub(3), 4, 24, theme::CYAN);
+            }
+            let text = format!("{}{title}", if sel { "> " } else { "  " });
+            c.text(c.font_body, 18, y as i32, &text, if sel { theme::MINT } else { theme::LABEL });
+            y += 26;
+        }
+
+        y += 4;
+        if !menu.status.is_empty() {
+            c.text(c.font_small, 18, y as i32, &menu.status, theme::AMBER);
+        }
+        c.fill_rect(14, MENU_H - 34, MENU_W - 28, 2, theme::DIVIDER);
+        c.text(c.font_small, 18, (MENU_H - 25) as i32, loc.footer, theme::MUTED);
     }
 
     fn render_menu_canvas(menu: &MenuState) -> PixelCanvas {
@@ -1023,6 +1404,9 @@ mod win {
                 if !was {
                     let mut guard = OSD.lock().unwrap_or_else(|e| e.into_inner());
                     let osd = guard.get_or_insert_with(OsdRuntime::new);
+                    if let Some(lang_idx) = SETTINGS.iter().position(|s| s.key == "NOVA_LANG") {
+                        osd.menu.values[lang_idx] = crate::i18n::current().code().to_owned();
+                    }
                     osd.menu.dirty = true;
                 }
             }
@@ -1083,11 +1467,14 @@ mod win {
                         if let Some(path) = settings_path()
                             && let Err(e) = save_settings_to(&path, &osd.menu.to_entries())
                         {
-                            osd.menu.status = format!("SAVE ERR: {e}");
+                            let prefix = crate::i18n::osd(crate::i18n::current()).status_save_err;
+                            osd.menu.status = format!("{prefix}: {e}");
                         }
                     }
                     MenuEvent::ResetRequested => {
                         apply_live_setting("NOVA_VSYNC", "1");
+                        apply_live_setting("NOVA_LANG", "en");
+                        osd.menu.status = crate::i18n::osd(crate::i18n::current()).status_reset.to_owned();
                         if let Some(path) = settings_path() {
                             let _ = std::fs::remove_file(path);
                         }
@@ -1151,7 +1538,16 @@ mod win {
             }
             if let Some(buf) = &mut osd.menu_buf {
                 if osd.menu.dirty {
-                    let canvas = render_menu_canvas(&osd.menu);
+                    if osd.menu_gdi.is_none() && !osd.menu_gdi_failed {
+                        osd.menu_gdi = MenuGdiCanvas::new();
+                        osd.menu_gdi_failed = osd.menu_gdi.is_none();
+                    }
+                    let canvas = if let Some(gdi) = osd.menu_gdi.as_mut() {
+                        render_menu_gdi(gdi, &osd.menu);
+                        gdi.to_pixel_canvas()
+                    } else {
+                        render_menu_canvas(&osd.menu)
+                    };
                     if let Some(packed) = canvas.pack_for_format(format, buf.pitch as usize) {
                         buf.upload(&packed);
                     }

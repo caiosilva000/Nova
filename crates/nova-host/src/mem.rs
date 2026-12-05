@@ -254,16 +254,33 @@ impl CardHost {
         }
     }
 
-    /// The host resource of a block at `offset`, its GPU base address, local offset in that resource, and bytes left
-    /// in the slice from `local_offset`.
-    fn resource_at(&self, id: BlockId, offset: u64) -> Option<(ID3D12Resource, u64, u64, u64)> {
+    /// The host resource of a block at `offset`, returning `(res, local_offset, room, span_start, span_end, base_local)`
+    /// so `mem::buffer_at()` can cache the linear `(span_start..span_end) -> (base_local, res)` mapping thread-locally.
+    fn resource_span(
+        &self,
+        id: BlockId,
+        at: u64,
+        offset: u64,
+        region_start: u64,
+        region_end: u64,
+    ) -> Option<(ID3D12Resource, u64, u64, u64, u64, u64)> {
         match self.blocks.get(&id)? {
-            Blk::Heap { buf, gpu_va, .. } => Some((buf.clone(), *gpu_va, offset, u64::MAX)),
+            Blk::Heap { buf, .. } => {
+                let room = region_end.saturating_sub(at);
+                let base_local = offset.saturating_sub(at - region_start);
+                Some((buf.clone(), offset, room, region_start, region_end, base_local))
+            }
             Blk::Reserved { slices, .. } => {
                 let idx = (offset / RESERVED_SLICE) as usize;
                 let local = offset % RESERVED_SLICE;
-                let (r, gpu_va, width) = slices.get(idx)?;
-                Some((r.clone(), *gpu_va, local, width.saturating_sub(local)))
+                let (r, _, width) = slices.get(idx)?;
+                let slice_room = width.saturating_sub(local);
+                let room = region_end.saturating_sub(at).min(slice_room);
+                let slice_va_start = at - local;
+                let span_start = slice_va_start.max(region_start);
+                let span_end = at.saturating_add(room);
+                let base_local = span_start - slice_va_start;
+                Some((r.clone(), local, room, span_start, span_end, base_local))
             }
             Blk::Ram { .. } | Blk::Placeholder { .. } | Blk::Pool { .. } => None,
         }
@@ -1374,14 +1391,87 @@ pub fn gpu_address(at: u64) -> Option<(u64, u64)> {
     Some((gpu_va, room))
 }
 
+struct BufferAtCache {
+    epoch: u64,
+    len: usize,
+    next: usize,
+    entries: [Option<(u64, u64, u64, ID3D12Resource)>; 8],
+}
+
+thread_local! {
+    static BUFFER_AT_CACHE: std::cell::RefCell<BufferAtCache> = const {
+        std::cell::RefCell::new(BufferAtCache {
+            epoch: u64::MAX,
+            len: 0,
+            next: 0,
+            entries: [const { None }; 8],
+        })
+    };
+}
+
 /// The host buffer behind title address `at` (card memory, or PC memory the GPU reads), the offset there, and the
 /// bytes of its region from there.
 pub fn buffer_at(at: u64) -> Option<(ID3D12Resource, u64, u64)> {
-    with_read(|x| {
+    let epoch = REGION_EPOCH.load(std::sync::atomic::Ordering::Acquire);
+    let hit = BUFFER_AT_CACHE.with(|c| {
+        let mut cache = c.borrow_mut();
+        if cache.epoch != epoch {
+            cache.epoch = epoch;
+            let n = cache.len;
+            for ent in &mut cache.entries[..n] {
+                *ent = None;
+            }
+            cache.len = 0;
+            cache.next = 0;
+            return None;
+        }
+        for entry in &cache.entries[..cache.len] {
+            if let Some((s, e, base_local, res)) = entry
+                && at >= *s
+                && at < *e
+            {
+                return Some((res.clone(), base_local + (at - s), e - at));
+            }
+        }
+        None
+    });
+    if hit.is_some() {
+        return hit;
+    }
+    let (res, snap_epoch) = with_read(|x| {
+        let ep = REGION_EPOCH.load(std::sync::atomic::Ordering::Acquire);
+        let r = x.region(at)?;
         let v = x.gpu_address(at).ok()?;
-        let (res, _, local, slice_room) = x.host.resource_at(v.at.resource, v.at.offset)?;
-        Some((res, local, v.room.min(slice_room)))
-    })
+        let region_end = (r.start + r.len).min(at.saturating_add(v.room));
+        let span = x.host.resource_span(v.at.resource, at, v.at.offset, r.start, region_end)?;
+        Some((span, ep))
+    })?;
+    let (buf, local, room, s, e, base_local) = res;
+    if s < e {
+        BUFFER_AT_CACHE.with(|c| {
+            let mut cache = c.borrow_mut();
+            if cache.epoch != snap_epoch {
+                cache.epoch = snap_epoch;
+                let n = cache.len;
+                for ent in &mut cache.entries[..n] {
+                    *ent = None;
+                }
+                cache.len = 0;
+                cache.next = 0;
+            }
+            let slot = if cache.len < cache.entries.len() {
+                let i = cache.len;
+                cache.len += 1;
+                i
+            } else {
+                let i = cache.next;
+                cache.next = (i + 1) % cache.entries.len();
+                i
+            };
+            cache.entries[slot] = Some((s, e, base_local, buf.clone()));
+        });
+    }
+    Some((buf, local, room))
 }
 
 /// CopyPageMappingsBatchX: maps 64 KiB page ranges from `pool` into GPU-only reserved slices via UpdateTileMappings.

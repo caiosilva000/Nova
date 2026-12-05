@@ -78,24 +78,30 @@ fn dead_rt_kind(container: &[u8]) -> Option<DeadRtKind> {
 
 fn dead_rt_skip_enabled_from_env(
     builder_env: Option<&std::ffi::OsStr>,
-    hw_rt_env: Option<&std::ffi::OsStr>,
+    nova_hw_rt_env: Option<&std::ffi::OsStr>,
+    nvrt_hw_rt_env: Option<&std::ffi::OsStr>,
     skip_dead_env: Option<&std::ffi::OsStr>,
 ) -> bool {
-    let rt_on = builder_env.is_some_and(|v| v == "1") || hw_rt_env.is_some_and(|v| v == "1");
+    let rt_on = builder_env.is_some_and(|v| v == "1")
+        || nova_hw_rt_env.is_some_and(|v| v == "1")
+        || nvrt_hw_rt_env.is_some_and(|v| v == "1");
     !rt_on && skip_dead_env.is_none_or(|v| v != "0")
 }
 
 /// Whether dead ray-tracing compute passes are skipped while the BVH builder is off.
-/// Default ON unless `NOVA_BVH_BUILDER=1`, `NVRT_HW_RT=1`, or `NOVA_RT_SKIP_DEAD=0`.
+/// Default ON unless `NOVA_BVH_BUILDER=1`, `NOVA_HW_RT=1`, `NVRT_HW_RT=1`, or `NOVA_RT_SKIP_DEAD=0`.
 fn rt_skip_dead_enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        let on = dead_rt_skip_enabled_from_env(
-            std::env::var_os("NOVA_BVH_BUILDER").as_deref(),
-            std::env::var_os("NVRT_HW_RT").as_deref(),
-            std::env::var_os("NOVA_RT_SKIP_DEAD").as_deref(),
-        );
-        tracing::warn!(target: "nova", on, "nova pipelines: NOVA_RT_SKIP_DEAD");
+        let hwrt = crate::hwrt::requested();
+        let on = !hwrt
+            && dead_rt_skip_enabled_from_env(
+                std::env::var_os("NOVA_BVH_BUILDER").as_deref(),
+                std::env::var_os("NOVA_HW_RT").as_deref(),
+                std::env::var_os("NVRT_HW_RT").as_deref(),
+                std::env::var_os("NOVA_RT_SKIP_DEAD").as_deref(),
+            );
+        tracing::warn!(target: "nova", on, hwrt, "nova pipelines: NOVA_RT_SKIP_DEAD");
         on
     })
 }
@@ -308,9 +314,117 @@ fn note_refused(what: &str) {
     }
 }
 
-/// The host pipeline of one of our pipelines, if made (never waits).
+/// First 8 bytes of the BLAKE3 digest of a shader container, as a big-endian `u64`
+/// (matching the 16-hex-char prefix used by `nvrt-gpu`).
+fn blake3_prefix_u64(bytes: &[u8]) -> u64 {
+    let h = blake3::hash(bytes);
+    u64::from_be_bytes(h.as_bytes()[..8].try_into().unwrap())
+}
+
+/// Confirmed one-shot cutscene lighting/tiling/bake/head-blendshape compute shaders.
+/// Prioritized at creation and waited for before dispatch so one-shot dispatches are never silently dropped.
+pub fn is_scene_input_compute(hash: u64) -> bool {
+    matches!(
+        hash,
+        0x970c4fbb3b017c0e
+            | 0x068c90badc86f1fd
+            | 0xe4a7e088c7780ce8
+            | 0xebe4e53f031f5249
+            | 0x2cc4c197ee29e291
+            | 0x369cbe906ea72764
+            | 0x61e54e90adccaf6a
+    )
+}
+
+/// Confirmed decoration-bake pixel shaders prioritized alongside `is_scene_input_compute`.
+pub fn is_bake_pixel_shader(hash: u64) -> bool {
+    matches!(
+        hash,
+        0xc0a7fe77b1862e10
+            | 0x0d1575a396dfe513
+            | 0xb7cfd8dda91ebb6b
+            | 0x280967ad158cee0b
+            | 0xfa455c8a3c32577b
+            | 0xd126bcae5d5d8d26
+            | 0xfcee612943c008e0
+    )
+}
+
+/// Water tiled-lighting compute shaders that emit dark tile blocks on 32-lane GPUs (matches `nvrt-gpu`).
+fn is_water_light_skipped(shaders: &[Arc<Shader>]) -> bool {
+    static SKIP_WATER: OnceLock<bool> = OnceLock::new();
+    let skip = *SKIP_WATER.get_or_init(|| {
+        !std::env::var_os("NOVA_WATER_LIGHT").is_some_and(|v| v == "1")
+            && nvrt_shader::emit::host_settings()[0] == 32
+    });
+    skip && shaders.iter().filter(|s| s.stage == "compute").any(|s| {
+        matches!(blake3_prefix_u64(&s.bytes), 0x5dc3b25986622949 | 0x6f225b641c5b0708)
+    })
+}
+
+fn is_scene_input_compute_pipeline(pp: &Pipeline) -> bool {
+    if pp.kind == Kind::Compute {
+        return pp.shaders.iter().filter(|s| s.stage == "compute").any(|s| is_scene_input_compute(blake3_prefix_u64(&s.bytes)));
+    }
+    pp.shaders.iter().filter(|s| s.stage == "pixel").any(|s| is_bake_pixel_shader(blake3_prefix_u64(&s.bytes)))
+}
+
+static HAS_SCENE_INPUT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static SCENE_INPUT: Mutex<Option<std::collections::HashSet<usize>>> = Mutex::new(None);
+
+fn is_scene_input_tracked(p: This) -> bool {
+    if !HAS_SCENE_INPUT.load(Relaxed) {
+        return false;
+    }
+    SCENE_INPUT
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+        .is_some_and(|s| s.contains(&(p as usize)))
+}
+
+fn wait_for_scene_input<'a>(p: This, pp: &'a Pipeline) -> Option<&'a HostPipeline> {
+    static GAVE_UP: Mutex<Option<std::collections::HashSet<usize>>> = Mutex::new(None);
+    if GAVE_UP
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+        .is_some_and(|g| g.contains(&(p as usize)))
+    {
+        return None;
+    }
+    wanted(p);
+    let started = std::time::Instant::now();
+    let limit = std::time::Duration::from_millis(2000);
+    loop {
+        std::thread::sleep(std::time::Duration::from_millis(1));
+        if let Some(opt) = pp.host.get() {
+            return opt.as_ref()?.downcast_ref::<HostPipeline>();
+        }
+        if started.elapsed() >= limit {
+            break;
+        }
+    }
+    GAVE_UP
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get_or_insert_with(Default::default)
+        .insert(p as usize);
+    None
+}
+
+/// The host pipeline of one of our pipelines, if made.
+/// Never waits for ordinary pipelines, except confirmed one-shot `scene_input` compute pipelines
+/// (`is_scene_input_compute`), which do a bounded wait (2000 ms) so one-shot dispatches are not dropped.
 pub fn ready<'a>(p: This) -> Option<&'a HostPipeline> {
-    pipeline(p)?.host.get()?.as_ref()?.downcast_ref::<HostPipeline>()
+    let pp = pipeline(p)?;
+    if let Some(opt) = pp.host.get() {
+        return opt.as_ref()?.downcast_ref::<HostPipeline>();
+    }
+    if pp.kind == Kind::Compute && is_scene_input_tracked(p) && !should_not_wait(p, true) {
+        return wait_for_scene_input(p, pp);
+    }
+    None
 }
 
 /// Startup/background prewarm mode.
@@ -912,14 +1026,29 @@ mod startup_tests {
 /// The title made a pipeline: if it was used in an earlier run (`pipelines.used`), prioritize translating its shaders
 /// and compiling its host PSO ahead of the remaining unused pipelines.
 pub fn made(p: This) {
-    if let Some(pp) = pipeline(p)
-        && is_dead_rt_pipeline(pp).is_some()
-    {
-        mark_dead_rt_skipped(pp);
-        return;
-    }
+    let scene_input = if let Some(pp) = pipeline(p) {
+        if is_dead_rt_pipeline(pp).is_some() {
+            mark_dead_rt_skipped(pp);
+            return;
+        }
+        is_scene_input_compute_pipeline(pp)
+    } else {
+        false
+    };
     REGISTERED.lock().unwrap_or_else(|e| e.into_inner()).push(p as usize);
     let mode = prewarm_mode();
+    if scene_input {
+        SCENE_INPUT.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(Default::default).insert(p as usize);
+        HAS_SCENE_INPUT.store(true, Relaxed);
+        if workers().is_some() {
+            let mut prewarm = PREWARM.lock().unwrap_or_else(|e| e.into_inner());
+            prewarm.untranslated.push_front(p as usize);
+            if mode == PrewarmMode::All {
+                prewarm.mark_full_seen(p as usize);
+            }
+            return;
+        }
+    }
     if pipeline(p).is_some_and(|pp| crate::library::used(console_key(pp))) && workers().is_some() {
         let mut prewarm = PREWARM.lock().unwrap_or_else(|e| e.into_inner());
         prewarm.untranslated.push_back(p as usize);
@@ -1086,13 +1215,14 @@ fn build(p: &Pipeline) -> Result<HostPipeline, String> {
                 });
             }
         }
+        let aniso_point_mip = aniso_point_mip_supported(&g.device);
         for (n, s) in t.static_samplers.iter().enumerate() {
             samplers.push(D3D12_STATIC_SAMPLER_DESC {
-                Filter: D3D12_FILTER(s.filter_for_host(false) as i32),
+                Filter: D3D12_FILTER(s.filter_for_host(aniso_point_mip) as i32),
                 AddressU: D3D12_TEXTURE_ADDRESS_MODE(s.address[0] as i32),
                 AddressV: D3D12_TEXTURE_ADDRESS_MODE(s.address[1] as i32),
                 AddressW: D3D12_TEXTURE_ADDRESS_MODE(s.address[2] as i32),
-                MipLODBias: s.mip_lod_bias,
+                MipLODBias: s.mip_lod_bias_for_host(),
                 MaxAnisotropy: s.max_anisotropy,
                 ComparisonFunc: D3D12_COMPARISON_FUNC(s.comparison as i32),
                 BorderColor: D3D12_STATIC_BORDER_COLOR(s.border as i32),
@@ -1125,7 +1255,7 @@ fn build(p: &Pipeline) -> Result<HostPipeline, String> {
         graphics(g, p, &root, &stages)?
     };
     let builder = bound.iter().any(|s| translated(&s.shader).is_some_and(|t| t.builder));
-    let skipped = crate::draw::is_skipped_shaders(&p.shaders);
+    let skipped = crate::draw::is_skipped_shaders(&p.shaders) || is_water_light_skipped(&p.shaders);
     let ray_queries = if compute {
         bound.first().and_then(|s| translated(&s.shader)).map(|t| t.host.ray_queries.clone())
     } else {
@@ -1237,7 +1367,34 @@ fn graphics(
     }
     let name = pipeline_name(p);
     if stages[0].0.stage == "mesh" {
+        let mut linked_buffers: Option<(HostShader, Option<HostShader>)> = None;
+        let ms_host = &translated(stages[0].0).ok_or("gone")?.host;
+        if nvrt_shader::emit::mesh_requires_link(&ms_host.dxil).unwrap_or(false) {
+            use crate::shader_cache::{MeshLink, linked_shader};
+            let linked_ps = stages
+                .get(1)
+                .map(|(pixel, _)| linked_shader(&pixel.bytes, MeshLink::Pixel))
+                .transpose()
+                .map_err(|e| format!("pixel signature link: {e}"))?;
+            let pixel_dxil = linked_ps.as_ref().map(|pixel| pixel.dxil.as_slice());
+            let linked_ms = linked_shader(&stages[0].0.bytes, MeshLink::Mesh(pixel_dxil))
+                .map_err(|e| format!("mesh signature link: {e}"))?;
+            let (ms_ref, ps_ref) = linked_buffers.insert((linked_ms, linked_ps));
+            desc.VS = D3D12_SHADER_BYTECODE {
+                pShaderBytecode: ms_ref.dxil.as_ptr().cast(),
+                BytecodeLength: ms_ref.dxil.len(),
+            };
+            if let Some(shader) = ps_ref {
+                desc.PS = D3D12_SHADER_BYTECODE {
+                    pShaderBytecode: shader.dxil.as_ptr().cast(),
+                    BytecodeLength: shader.dxil.len(),
+                };
+            }
+        }
         return mesh(g, root, &desc, s.depth_bounds, &name).map_err(|e| format!("mesh pipeline: {e}"));
+    }
+    if s.depth_bounds {
+        return graphics_depth_bounds(g, root, &desc, &name).map_err(|e| format!("graphics depth-bounds pipeline: {e}"));
     }
     crate::library::pipeline(
         &name,
@@ -1264,6 +1421,93 @@ fn graphics(
 /// A stream subobject: its type, then its description, pointer-aligned.
 #[repr(C, align(8))]
 struct Sub<T>(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE, T);
+
+fn aniso_point_mip_supported(device: &ID3D12Device) -> bool {
+    static SUPPORTED: OnceLock<bool> = OnceLock::new();
+    *SUPPORTED.get_or_init(|| {
+        let mut opts = D3D12_FEATURE_DATA_D3D12_OPTIONS19::default();
+        // SAFETY: `opts` is a valid out-buffer matching `D3D12_FEATURE_D3D12_OPTIONS19`.
+        unsafe {
+            device
+                .CheckFeatureSupport(
+                    D3D12_FEATURE_D3D12_OPTIONS19,
+                    (&raw mut opts).cast(),
+                    size_of::<D3D12_FEATURE_DATA_D3D12_OPTIONS19>() as u32,
+                )
+                .is_ok()
+                && opts.AnisoFilterWithPointMipSupported.as_bool()
+        }
+    })
+}
+
+/// Non-mesh graphics pipeline with `DepthBoundsTestEnable = true`, built via `CreatePipelineState` (`DEPTH_STENCIL1`).
+fn graphics_depth_bounds(
+    g: &crate::present::Gpu,
+    root: &ID3D12RootSignature,
+    d: &D3D12_GRAPHICS_PIPELINE_STATE_DESC,
+    name: &str,
+) -> windows::core::Result<ID3D12PipelineState> {
+    use windows::core::Interface;
+    #[repr(C)]
+    struct Stream {
+        root: Sub<*mut std::ffi::c_void>,
+        vs: Sub<D3D12_SHADER_BYTECODE>,
+        ps: Sub<D3D12_SHADER_BYTECODE>,
+        gs: Sub<D3D12_SHADER_BYTECODE>,
+        blend: Sub<D3D12_BLEND_DESC>,
+        mask: Sub<u32>,
+        raster: Sub<D3D12_RASTERIZER_DESC>,
+        depth: Sub<D3D12_DEPTH_STENCIL_DESC1>,
+        input: Sub<D3D12_INPUT_LAYOUT_DESC>,
+        strip_cut: Sub<D3D12_INDEX_BUFFER_STRIP_CUT_VALUE>,
+        topology: Sub<D3D12_PRIMITIVE_TOPOLOGY_TYPE>,
+        targets: Sub<D3D12_RT_FORMAT_ARRAY>,
+        dsv: Sub<DXGI_FORMAT>,
+        samples: Sub<DXGI_SAMPLE_DESC>,
+    }
+    let ds = d.DepthStencilState;
+    let depth = D3D12_DEPTH_STENCIL_DESC1 {
+        DepthEnable: ds.DepthEnable,
+        DepthWriteMask: ds.DepthWriteMask,
+        DepthFunc: ds.DepthFunc,
+        StencilEnable: ds.StencilEnable,
+        StencilReadMask: ds.StencilReadMask,
+        StencilWriteMask: ds.StencilWriteMask,
+        FrontFace: ds.FrontFace,
+        BackFace: ds.BackFace,
+        DepthBoundsTestEnable: true.into(),
+    };
+    let mut stream = Stream {
+        root: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_ROOT_SIGNATURE, root.as_raw()),
+        vs: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_VS, d.VS),
+        ps: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PS, d.PS),
+        gs: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_GS, d.GS),
+        blend: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_BLEND, d.BlendState),
+        mask: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_SAMPLE_MASK, d.SampleMask),
+        raster: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RASTERIZER, d.RasterizerState),
+        depth: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL1, depth),
+        input: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_INPUT_LAYOUT, d.InputLayout),
+        strip_cut: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_IB_STRIP_CUT_VALUE, d.IBStripCutValue),
+        topology: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PRIMITIVE_TOPOLOGY, d.PrimitiveTopologyType),
+        targets: Sub(
+            D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RENDER_TARGET_FORMATS,
+            D3D12_RT_FORMAT_ARRAY { RTFormats: d.RTVFormats, NumRenderTargets: d.NumRenderTargets },
+        ),
+        dsv: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL_FORMAT, d.DSVFormat),
+        samples: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_SAMPLE_DESC, d.SampleDesc),
+    };
+    let desc = D3D12_PIPELINE_STATE_STREAM_DESC {
+        SizeInBytes: size_of::<Stream>(),
+        pPipelineStateSubobjectStream: (&raw mut stream).cast(),
+    };
+    let device = g.device.cast::<ID3D12Device2>()?;
+    crate::library::pipeline(
+        name,
+        // SAFETY (both): the stream holds whole subobjects pointing at live data.
+        |l, n| unsafe { l.LoadPipeline(n, &desc) },
+        || unsafe { device.CreatePipelineState(&desc) },
+    )
+}
 
 /// A mesh pipeline: the pipeline-state stream form (no input layout), from the graphics description built for it
 /// (its VS is the mesh shader). Triangle topology named (the translation makes triangle mesh shaders only; Nova's
@@ -1375,7 +1619,7 @@ fn root_signature(
 
 #[cfg(test)]
 mod dead_rt_tests {
-    use super::{DeadRtKind, dead_rt_kind, dead_rt_skip_enabled_from_env};
+    use super::{DeadRtKind, dead_rt_kind, dead_rt_skip_enabled_from_env, is_scene_input_compute};
     use std::ffi::OsStr;
 
     #[test]
@@ -1411,13 +1655,34 @@ mod dead_rt_tests {
     #[test]
     fn dead_rt_policy_defaults_on_and_disables_for_zero_or_rt_enabled() {
         let s = OsStr::new;
-        assert!(dead_rt_skip_enabled_from_env(None, None, None));
-        assert!(dead_rt_skip_enabled_from_env(Some(s("0")), None, None));
-        assert!(dead_rt_skip_enabled_from_env(None, None, Some(s("1"))));
-        assert!(!dead_rt_skip_enabled_from_env(None, None, Some(s("0"))));
-        assert!(!dead_rt_skip_enabled_from_env(Some(s("1")), None, None));
-        assert!(!dead_rt_skip_enabled_from_env(Some(s("1")), None, Some(s("1"))));
-        assert!(!dead_rt_skip_enabled_from_env(None, Some(s("1")), None));
-        assert!(!dead_rt_skip_enabled_from_env(None, Some(s("1")), Some(s("1"))));
+        assert!(dead_rt_skip_enabled_from_env(None, None, None, None));
+        assert!(dead_rt_skip_enabled_from_env(Some(s("0")), None, None, None));
+        assert!(dead_rt_skip_enabled_from_env(None, None, None, Some(s("1"))));
+        assert!(!dead_rt_skip_enabled_from_env(None, None, None, Some(s("0"))));
+        assert!(!dead_rt_skip_enabled_from_env(Some(s("1")), None, None, None));
+        assert!(!dead_rt_skip_enabled_from_env(Some(s("1")), None, None, Some(s("1"))));
+        // Both NOVA_HW_RT=1 and NVRT_HW_RT=1 must disable dead-RT skipping.
+        assert!(!dead_rt_skip_enabled_from_env(None, Some(s("1")), None, None));
+        assert!(!dead_rt_skip_enabled_from_env(None, Some(s("1")), None, Some(s("1"))));
+        assert!(!dead_rt_skip_enabled_from_env(None, None, Some(s("1")), None));
+        assert!(!dead_rt_skip_enabled_from_env(None, None, Some(s("1")), Some(s("1"))));
+    }
+
+    #[test]
+    fn scene_input_compute_matches_all_seven_confirmed_hashes() {
+        for h in [
+            0x970c4fbb3b017c0e,
+            0x068c90badc86f1fd,
+            0xe4a7e088c7780ce8,
+            0xebe4e53f031f5249,
+            0x2cc4c197ee29e291,
+            0x369cbe906ea72764,
+            0x61e54e90adccaf6a,
+        ] {
+            assert!(is_scene_input_compute(h), "expected {h:#018x} to match");
+        }
+        assert!(!is_scene_input_compute(0));
+        assert!(!is_scene_input_compute(0xdeadbeefcafebabe));
+        assert!(!is_scene_input_compute(0x61e54e90adccaf6b));
     }
 }

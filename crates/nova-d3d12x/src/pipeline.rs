@@ -412,6 +412,7 @@ pub extern "system" fn create_stream(_: This, desc: *const u8, _iid: *const Iid,
         return E_INVALIDARG;
     }
     let (mut shaders, mut root, mut state) = (Vec::new(), std::ptr::null(), GraphicsState::default());
+    let mut has_depth_stencil = false;
     let mut at = 0;
     while at + 8 <= desc.size {
         // SAFETY: inside the stream the title passes.
@@ -427,10 +428,17 @@ pub extern "system" fn create_stream(_: This, desc: *const u8, _iid: *const Iid,
             } else if kind == 0 {
                 root = desc.stream.add(at + 8).cast::<This>().read_unaligned();
             } else {
+                if kind == 11 || kind == 21 {
+                    has_depth_stencil = true;
+                }
                 state.read(kind, desc.stream.add(at));
             }
         }
         at += size;
+    }
+    if !has_depth_stencil && state.depth_format == 0 {
+        // Match D3D12 stream defaults: DepthEnable is false when neither depth-stencil nor DSVFormat is supplied.
+        state.depth_stencil[0..4].copy_from_slice(&0u32.to_le_bytes());
     }
     let compute = shaders.iter().all(|s| s.stage == "compute") && !shaders.is_empty();
     if compute {

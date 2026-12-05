@@ -84,6 +84,13 @@ fn skips(c: char) -> bool {
 
 pub(crate) const SLOTS: usize = 64;
 
+/// Flags for `Root::table_prepped` / `Root::recent_prepped`:
+/// - `PREP_CHECKED_TEX`: the table was scanned with `want_textures == true`.
+/// - `PREP_HAS_TEX`: at least one host-rendered texture was found in the table (only these entries
+///   need invalidation in `clear_prepped()` across `Targets`/`Barrier`/`Copy`/`Clear` commands).
+const PREP_CHECKED_TEX: u8 = 1;
+const PREP_HAS_TEX: u8 = 2;
+
 /// One root (graphics or compute) as the title set it, by root parameter.
 pub struct Root {
     tables: [u64; SLOTS],
@@ -93,18 +100,18 @@ pub struct Root {
     constants: Box<[[u32; 64]; SLOTS]>,
     /// Per-list cache of `(handle, max_span, relocated_slot)` so unchanged root tables skip `relocate_table`.
     table_reloc: [(u64, u32, Option<u32>); SLOTS],
-    /// Per-list cache of `(handle, max_span, prepped_textures)` so unchanged root tables skip `prepare_table`.
-    table_prepped: [(u64, u32, bool); SLOTS],
-    /// 128-entry 2-way set-associative per-list cache of recently relocated `(handle, max_span, relocated_slot)` so
-    /// alternating between material/light tables on the same slot reuses the `dyn_ring` copy in ~2 ns (1 cache line).
-    recent_reloc: [(u64, u32, u32); 128],
+    /// Per-list cache of `(handle, max_span, prep_flags)` so unchanged root tables skip `prepare_table`.
+    table_prepped: [(u64, u32, u8); SLOTS],
+    /// 256-entry 4-way set-associative per-list cache (64 sets, 1 cache line per set) of recently relocated
+    /// `(handle, max_span, relocated_slot)` so alternating between material/light tables reuses the `dyn_ring` copy.
+    recent_reloc: [(u64, u32, u32); 256],
     recent_next: usize,
-    /// 128-entry 2-way set-associative per-list cache of recently prepared `(handle, max_span, prepped_textures)` so
-    /// alternating between material/object tables on the same root slot skips redundant `prepare_table` calls in ~2 ns.
-    recent_prepped: [(u64, u32, bool); 128],
+    /// 256-entry 4-way set-associative per-list cache (64 sets, 1 cache line per set) of recently prepared
+    /// `(handle, max_span, prep_flags)` so alternating between material/object tables skips redundant `prepare_table`.
+    recent_prepped: [(u64, u32, u8); 256],
     recent_prepped_next: usize,
-    /// True if any entry in `table_prepped` or `recent_prepped` has `want_tex == true`, so `clear_prepped()` skips
-    /// scanning all 192 entries when no texture-bearing table was cached since the last invalidation.
+    /// True if any entry in `table_prepped` or `recent_prepped` has `PREP_HAS_TEX`, so `clear_prepped()` skips
+    /// scanning when no host-rendered texture was cached since the last invalidation.
     has_prepped_tex: bool,
 }
 
@@ -116,10 +123,10 @@ impl Default for Root {
             views: [0; SLOTS],
             constants: Box::new([[0; 64]; SLOTS]),
             table_reloc: [(0, 0, None); SLOTS],
-            table_prepped: [(0, 0, false); SLOTS],
-            recent_reloc: [(0, 0, 0); 128],
+            table_prepped: [(0, 0, 0); SLOTS],
+            recent_reloc: [(0, 0, 0); 256],
             recent_next: 0,
-            recent_prepped: [(0, 0, false); 128],
+            recent_prepped: [(0, 0, 0); 256],
             recent_prepped_next: 0,
             has_prepped_tex: false,
         }
@@ -129,15 +136,15 @@ impl Default for Root {
 impl Root {
     #[inline]
     fn recent_set(handle: u64) -> usize {
-        ((((handle >> 5).wrapping_mul(0x9e37_79b9_7f4a_7c15)) >> 58) as usize) << 1
+        ((((handle >> 5).wrapping_mul(0x9e37_79b9_7f4a_7c15)) >> 58) as usize) << 2
     }
 
     fn clear_table_cache(&mut self) {
         self.table_reloc = [(0, 0, None); SLOTS];
-        self.table_prepped = [(0, 0, false); SLOTS];
-        self.recent_reloc = [(0, 0, 0); 128];
+        self.table_prepped = [(0, 0, 0); SLOTS];
+        self.recent_reloc = [(0, 0, 0); 256];
         self.recent_next = 0;
-        self.recent_prepped = [(0, 0, false); 128];
+        self.recent_prepped = [(0, 0, 0); 256];
         self.recent_prepped_next = 0;
         self.has_prepped_tex = false;
     }
@@ -146,77 +153,82 @@ impl Root {
         if !self.has_prepped_tex {
             return;
         }
-        // Only invalidate entries that contained textures (had_tex == true); pure CBV/buffer
-        // tables do not need re-transitioning across Targets/Barrier/Copy commands.
+        // Only invalidate entries that actually contained host-rendered textures (`PREP_HAS_TEX`); pure
+        // CBV/buffer/placed-texture tables do not need re-transitioning across Targets/Barrier/Copy commands.
         for e in &mut self.table_prepped {
-            if e.2 {
-                *e = (0, 0, false);
+            if (e.2 & PREP_HAS_TEX) != 0 {
+                *e = (0, 0, 0);
             }
         }
         for e in &mut self.recent_prepped {
-            if e.2 {
-                *e = (0, 0, false);
+            if (e.2 & PREP_HAS_TEX) != 0 {
+                *e = (0, 0, 0);
             }
         }
         self.has_prepped_tex = false;
     }
 
     #[inline]
-    fn set_table_prepped(&mut self, s: usize, handle: u64, span: u32, want_tex: bool) {
-        self.table_prepped[s] = (handle, span, want_tex);
-        if want_tex {
+    fn set_table_prepped(&mut self, s: usize, handle: u64, span: u32, flags: u8) {
+        self.table_prepped[s] = (handle, span, flags);
+        if (flags & PREP_HAS_TEX) != 0 {
             self.has_prepped_tex = true;
         }
     }
 
     #[inline]
-    fn has_recent_prepped(&self, handle: u64, span: u32, want_tex: bool) -> bool {
+    fn find_recent_prepped(&self, handle: u64, span: u32, want_tex: bool) -> Option<(u32, u8)> {
         let base = Self::recent_set(handle);
-        let a = self.recent_prepped[base];
-        if a.0 == handle && span <= a.1 && (!want_tex || a.2) {
-            return true;
+        for way in 0..4 {
+            let e = self.recent_prepped[base + way];
+            if e.0 == handle && span <= e.1 && (!want_tex || (e.2 & PREP_CHECKED_TEX) != 0) {
+                return Some((e.1, e.2));
+            }
         }
-        let b = self.recent_prepped[base + 1];
-        b.0 == handle && span <= b.1 && (!want_tex || b.2)
+        None
     }
 
     #[inline]
-    fn push_recent_prepped(&mut self, handle: u64, span: u32, want_tex: bool) {
-        if want_tex {
+    fn push_recent_prepped(&mut self, handle: u64, span: u32, flags: u8) {
+        if (flags & PREP_HAS_TEX) != 0 {
             self.has_prepped_tex = true;
         }
         let base = Self::recent_set(handle);
-        if self.recent_prepped[base].0 == handle {
-            let e = &mut self.recent_prepped[base];
-            *e = (handle, span.max(e.1), e.2 || want_tex);
-            return;
+        let mut empty = None;
+        for way in 0..4 {
+            let e = &mut self.recent_prepped[base + way];
+            if e.0 == handle {
+                let merged_flags = if span > e.1 {
+                    flags | (e.2 & PREP_HAS_TEX)
+                } else if span < e.1 {
+                    e.2 | (flags & PREP_HAS_TEX)
+                } else {
+                    e.2 | flags
+                };
+                *e = (handle, span.max(e.1), merged_flags);
+                return;
+            }
+            if e.0 == 0 && empty.is_none() {
+                empty = Some(way);
+            }
         }
-        if self.recent_prepped[base + 1].0 == handle {
-            let e = &mut self.recent_prepped[base + 1];
-            *e = (handle, span.max(e.1), e.2 || want_tex);
-            return;
-        }
-        if self.recent_prepped[base].0 == 0 {
-            self.recent_prepped[base] = (handle, span, want_tex);
-        } else if self.recent_prepped[base + 1].0 == 0 {
-            self.recent_prepped[base + 1] = (handle, span, want_tex);
+        if let Some(way) = empty {
+            self.recent_prepped[base + way] = (handle, span, flags);
         } else {
-            let way = self.recent_prepped_next & 1;
-            self.recent_prepped[base + way] = (handle, span, want_tex);
-            self.recent_prepped_next ^= 1;
+            let way = self.recent_prepped_next & 3;
+            self.recent_prepped[base + way] = (handle, span, flags);
+            self.recent_prepped_next = self.recent_prepped_next.wrapping_add(1);
         }
     }
 
     #[inline]
     fn find_recent_reloc(&self, handle: u64, span: u32) -> Option<u32> {
         let base = Self::recent_set(handle);
-        let a = self.recent_reloc[base];
-        if a.0 == handle && span <= a.1 {
-            return Some(a.2);
-        }
-        let b = self.recent_reloc[base + 1];
-        if b.0 == handle && span <= b.1 {
-            return Some(b.2);
+        for way in 0..4 {
+            let e = self.recent_reloc[base + way];
+            if e.0 == handle && span <= e.1 {
+                return Some(e.2);
+            }
         }
         None
     }
@@ -224,38 +236,37 @@ impl Root {
     #[inline]
     fn push_recent_reloc(&mut self, handle: u64, span: u32, slot: u32) {
         let base = Self::recent_set(handle);
-        if self.recent_reloc[base].0 == handle {
-            let e = &mut self.recent_reloc[base];
-            *e = (handle, span.max(e.1), slot);
-            return;
+        let mut empty = None;
+        for way in 0..4 {
+            let e = &mut self.recent_reloc[base + way];
+            if e.0 == handle {
+                *e = (handle, span.max(e.1), slot);
+                return;
+            }
+            if e.0 == 0 && empty.is_none() {
+                empty = Some(way);
+            }
         }
-        if self.recent_reloc[base + 1].0 == handle {
-            let e = &mut self.recent_reloc[base + 1];
-            *e = (handle, span.max(e.1), slot);
-            return;
-        }
-        if self.recent_reloc[base].0 == 0 {
-            self.recent_reloc[base] = (handle, span, slot);
-        } else if self.recent_reloc[base + 1].0 == 0 {
-            self.recent_reloc[base + 1] = (handle, span, slot);
-        } else {
-            let way = self.recent_next & 1;
+        if let Some(way) = empty {
             self.recent_reloc[base + way] = (handle, span, slot);
-            self.recent_next ^= 1;
+        } else {
+            let way = self.recent_next & 3;
+            self.recent_reloc[base + way] = (handle, span, slot);
+            self.recent_next = self.recent_next.wrapping_add(1);
         }
     }
 }
 
-/// 128-entry 2-way set-associative per-list cache of `mem::gpu_address(a) -> Option<u64>`.
-/// Key `0` = empty; value `u64::MAX` = `None` (CPU-only memory).
+/// 128-entry 2-way set-associative per-list cache of `mem::gpu_address(a) -> Option<(u64, u64)>`.
+/// Key `0` = empty; `va == u64::MAX` = `None` (CPU-only memory).
 struct GpuVaCache {
-    entries: [(u64, u64); 128],
+    entries: [(u64, u64, u64); 128],
     next: usize,
 }
 
 impl Default for GpuVaCache {
     fn default() -> Self {
-        Self { entries: [(0, 0); 128], next: 0 }
+        Self { entries: [(0, 0, 0); 128], next: 0 }
     }
 }
 
@@ -267,35 +278,35 @@ impl GpuVaCache {
 
     #[inline]
     fn clear(&mut self) {
-        self.entries = [(0, 0); 128];
+        self.entries = [(0, 0, 0); 128];
         self.next = 0;
     }
 
     #[inline]
-    fn get(&self, addr: u64) -> Option<Option<u64>> {
+    fn get(&self, addr: u64) -> Option<Option<(u64, u64)>> {
         let base = Self::set_of(addr);
         let a = self.entries[base];
         if a.0 == addr {
-            return Some((a.1 != u64::MAX).then_some(a.1));
+            return Some((a.1 != u64::MAX).then_some((a.1, a.2)));
         }
         let b = self.entries[base + 1];
         if b.0 == addr {
-            return Some((b.1 != u64::MAX).then_some(b.1));
+            return Some((b.1 != u64::MAX).then_some((b.1, b.2)));
         }
         None
     }
 
     #[inline]
-    fn insert(&mut self, addr: u64, va: Option<u64>) {
-        let val = va.unwrap_or(u64::MAX);
+    fn insert(&mut self, addr: u64, res: Option<(u64, u64)>) {
+        let (va, room) = res.unwrap_or((u64::MAX, 0));
         let base = Self::set_of(addr);
         if self.entries[base].0 == addr || self.entries[base].0 == 0 {
-            self.entries[base] = (addr, val);
+            self.entries[base] = (addr, va, room);
         } else if self.entries[base + 1].0 == addr || self.entries[base + 1].0 == 0 {
-            self.entries[base + 1] = (addr, val);
+            self.entries[base + 1] = (addr, va, room);
         } else {
             let way = self.next & 1;
-            self.entries[base + way] = (addr, val);
+            self.entries[base + way] = (addr, va, room);
             self.next ^= 1;
         }
     }
@@ -512,9 +523,16 @@ pub struct State {
     set_root_views: [[u64; 32]; 2],
     set_root_consts: [RootConstCache; 2],
     set_heaps: [usize; 2],
+    /// Raw COM pointer of the currently bound shader-visible CBV/SRV/UAV host heap (`0` = none/unknown).
+    set_host_view_heap: usize,
     set_topology: u32,
     set_blend: Option<[u32; 4]>,
     set_stencil: Option<u32>,
+    set_depth_bounds: Option<(u32, u32)>,
+    set_viewports: Option<([[u32; 6]; 16], u8)>,
+    set_scissors: Option<([[i32; 4]; 16], u8)>,
+    set_index: Option<Option<(u64, u32, i32)>>,
+    set_vertex: [Option<(u64, u32, u32)>; 32],
     /// Per-list 4-entry cache of `(kind, stride) -> &'static ID3D12CommandSignature` (avoids `MADE.read()` per indirect).
     sig_cache: [(u32, u32, Option<&'static ID3D12CommandSignature>); 4],
     sig_next: usize,
@@ -605,9 +623,15 @@ pub fn after_cut(l: &mut NovaList) {
     l.draw.set_root_consts[0].clear();
     l.draw.set_root_consts[1].clear();
     l.draw.set_heaps = [0, 0];
+    l.draw.set_host_view_heap = 0;
     l.draw.set_topology = 0;
     l.draw.set_blend = None;
     l.draw.set_stencil = None;
+    l.draw.set_depth_bounds = None;
+    l.draw.set_viewports = None;
+    l.draw.set_scissors = None;
+    l.draw.set_index = None;
+    l.draw.set_vertex = [None; 32];
     l.draw.uav_clean = false;
     l.draw.roots[0].clear_table_cache();
     l.draw.roots[1].clear_table_cache();
@@ -638,8 +662,9 @@ pub fn after_cut(l: &mut NovaList) {
         unsafe { l.list.OMSetStencilRef(v) };
     }
     if let Some((a, b)) = r.bounds
-        && let Ok(l1) = l.list.cast::<ID3D12GraphicsCommandList1>()
+        && let Some(l1) = &l.list1
     {
+        l.draw.set_depth_bounds = Some((a.to_bits(), b.to_bits()));
         unsafe { l1.OMSetDepthBounds(a, b) };
     }
     if r.index_set {
@@ -669,9 +694,15 @@ pub(crate) fn after_pass(l: &mut NovaList) {
     l.draw.set_root_consts[0].clear();
     l.draw.set_root_consts[1].clear();
     l.draw.set_heaps = [0, 0];
+    l.draw.set_host_view_heap = 0;
     l.draw.set_topology = 0;
     l.draw.set_blend = None;
     l.draw.set_stencil = None;
+    l.draw.set_depth_bounds = None;
+    l.draw.set_viewports = None;
+    l.draw.set_scissors = None;
+    l.draw.set_index = None;
+    l.draw.set_vertex = [None; 32];
     l.draw.uav_clean = false;
     l.draw.roots[0].clear_table_cache();
     l.draw.roots[1].clear_table_cache();
@@ -702,7 +733,10 @@ pub(crate) fn after_pass(l: &mut NovaList) {
 
 fn direct_mesh_on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| !std::env::var("NOVA_DIRECT_MESH").is_ok_and(|v| v == "0"))
+    // Default OFF: console indirect DispatchMesh args often carry y=0, z=0, which PC D3D12
+    // drops as 0 thread groups (missing terrain / black sand / missing world meshes). Routing
+    // through `clamp.rs` normalizes `(x, 0, 0)` to `(x, 1, 1)`. Opt in with `NOVA_DIRECT_MESH=1`.
+    *ON.get_or_init(|| std::env::var("NOVA_DIRECT_MESH").is_ok_and(|v| v == "1"))
 }
 
 fn root_of(c: bool) -> usize {
@@ -940,9 +974,14 @@ pub fn command(l: &mut NovaList, c: &Command<'_>) {
     ) {
         litwatch::after_draw(l, c);
         snap::after(l);
-    }
-    // Depth-stencil twins this command wrote (twin.rs): into their textures now, then the title's state again.
-    if crate::twin::publish(l) {
+        // Depth-stencil twins this command wrote (twin.rs): into their textures now, then the title's state again.
+        if !l.written_twins.is_empty() && crate::twin::publish(l) {
+            after_pass(l);
+        }
+    } else if matches!(c, Command::ClearUavUint { .. } | Command::ClearUavFloat { .. })
+        && !l.written_twins.is_empty()
+        && crate::twin::publish(l)
+    {
         after_pass(l);
     }
 }
@@ -1044,7 +1083,7 @@ fn command_inner(l: &mut NovaList, c: &Command<'_>) {
                         None
                     };
                     r.table_reloc[s] = (0, 0, None);
-                    r.table_prepped[s] = (0, 0, false);
+                    r.table_prepped[s] = (0, 0, 0);
                 }
             }
         }
@@ -1102,7 +1141,11 @@ fn command_inner(l: &mut NovaList, c: &Command<'_>) {
             }
         }
         Command::DepthBounds(min, max) => {
-            if let Ok(l1) = l.list.cast::<ID3D12GraphicsCommandList1>() {
+            let bits = (min.to_bits(), max.to_bits());
+            if l.draw.set_depth_bounds != Some(bits)
+                && let Some(l1) = &l.list1
+            {
+                l.draw.set_depth_bounds = Some(bits);
                 // SAFETY: an open list.
                 unsafe { l1.OMSetDepthBounds(min, max) };
             }
@@ -1187,12 +1230,12 @@ fn command_inner(l: &mut NovaList, c: &Command<'_>) {
             }
         }
         Command::DispatchMesh { x } => {
-            if bind_mesh(l)
-                && let Ok(l6) = l.list.cast::<ID3D12GraphicsCommandList6>()
-            {
-                // SAFETY: as above; the console numbers mesh groups in x only.
+            if bind_mesh(l) && l.list6.is_some() {
                 mark(l);
-                unsafe { l6.DispatchMesh(x, 1, 1) };
+                if let Some(l6) = &l.list6 {
+                    // SAFETY: as above; the console numbers mesh groups in x only.
+                    unsafe { l6.DispatchMesh(x, 1, 1) };
+                }
                 COUNTS[4].fetch_add(1, Relaxed);
                 for t in &l.draw.colour {
                     crate::present::drawn_into(t);
@@ -1208,11 +1251,8 @@ fn command_inner(l: &mut NovaList, c: &Command<'_>) {
                 && (kind != 2 || (!dead_rt_off(l) && !skipped(l) && !builder_off(l)))
                 && mode != "none"
                 && !(mode == "nodispatch" && kind == 2);
-            // Fast path for DispatchMesh (kind == 10): telemetry across 278k+ executions proved max_gx <= 509 and
-            // zero over-65535 / zero dropped records, so bypass clamp.rs (saves ~1,600 compute dispatches, global UAV
-            // barriers, PSO rebinds, and scratch transitions per frame). Set NOVA_DIRECT_MESH=0 to force clamping.
-            // Fast path: DispatchMesh (kind == 10) executes directly without clamp.rs compute pass when
-            // `NOVA_DIRECT_MESH` is enabled (default ON; 278k+ executions observed with max_gx = 509, 0 over-65535).
+            // Optional bypass for DispatchMesh (kind == 10): default OFF so `clamp.rs` normalizes `(x, 0, 0)`
+            // to `(x, 1, 1)`. Opt in with `NOVA_DIRECT_MESH=1`.
             if wanted && kind == 10 && mode != "empty" && direct_mesh_on() {
                 let ready = bind_mesh(l);
                 let qslot = if ready { mesh_stats_begin(l) } else { None };
@@ -1237,7 +1277,7 @@ fn command_inner(l: &mut NovaList, c: &Command<'_>) {
             let t_ind = profiling().then(std::time::Instant::now);
             let clamp_kind = if mode == "empty" && kind == 2 { 3 } else { kind };
             let clamped = if wanted {
-                crate::clamp::clamp(&l.list, &mut l.draw.budget_slot, clamp_kind, stride, max, arguments, count)
+                crate::clamp::clamp(&l.list, &mut l.states, &mut l.draw.budget_slot, clamp_kind, stride, max, arguments, count)
             } else {
                 None
             };
@@ -1245,10 +1285,11 @@ fn command_inner(l: &mut NovaList, c: &Command<'_>) {
                 l.draw.rec_ns[4] += t.elapsed().as_nanos() as u64;
             }
             if clamped.is_some() {
+                // `clamp::clamp` only binds a compute root signature/params (`[1]`) and `SetPipelineState`;
+                // in D3D12, graphics (`[0]`) root state is completely independent and stays valid.
                 l.draw.set_pipeline = 0;
-                l.draw.set_root_sig = [0, 0];
-                l.draw.set_root_views = [[0; 32]; 2];
-                l.draw.set_root_consts[0].clear();
+                l.draw.set_root_sig[1] = 0;
+                l.draw.set_root_views[1] = [0; 32];
                 l.draw.set_root_consts[1].clear();
             }
             let ready = clamped.is_some()
@@ -1284,10 +1325,6 @@ fn command_inner(l: &mut NovaList, c: &Command<'_>) {
             } else {
                 if let Some(slot) = qslot {
                     mesh_stats_end(l, slot);
-                }
-                if let Some(c) = &clamped {
-                    // Return scratch to COMMON so the next clamp on this list does not hit D3D12 error 527.
-                    crate::clamp::release(&l.list, c);
                 }
                 INDIRECT[1].fetch_add(1, Relaxed);
             }
@@ -1372,14 +1409,22 @@ fn clear_uav(l: &mut NovaList, gpu_handle: u64, cpu_handle: u64, resource: This,
         l.states.want(&l.list, &tex, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
         tex
     };
-    let d3d_rects: Vec<windows::Win32::Foundation::RECT> = rects
-        .iter()
-        .map(|rc| windows::Win32::Foundation::RECT { left: rc.left, top: rc.top, right: rc.right, bottom: rc.bottom })
-        .collect();
+    let d3d_rects: Vec<windows::Win32::Foundation::RECT> = if rects.is_empty() {
+        Vec::new()
+    } else {
+        rects
+            .iter()
+            .map(|rc| windows::Win32::Foundation::RECT { left: rc.left, top: rc.top, right: rc.right, bottom: rc.bottom })
+            .collect()
+    };
+    let vis_raw = vis_heap.as_raw() as usize;
     // SAFETY: an open list; live visible heap, matching GPU/CPU UAV descriptors, and host resource in UAV state.
     unsafe {
-        l.list.SetDescriptorHeaps(&[Some(vis_heap)]);
-        l.draw.set_heaps = [0, 0];
+        if l.draw.set_host_view_heap != vis_raw {
+            l.list.SetDescriptorHeaps(&[Some(vis_heap)]);
+            l.draw.set_heaps = [0, 0];
+            l.draw.set_host_view_heap = vis_raw;
+        }
         match val {
             ClearVal::Uint(v) => l.list.ClearUnorderedAccessViewUint(host_gpu, host_cpu, &res, &v, &d3d_rects),
             // Structured buffers are created as RAW (R32_TYPELESS) on the host; D3D12 only allows ClearUAVUint on RAW,
@@ -2272,10 +2317,8 @@ fn host_topology(t: u32) -> u32 {
     }
 }
 
-/// Left out unless NOVA_SKIP says otherwise: compute 339ca8f420103222 (its loop never ends, found by NOVA_DRED), and the
-/// two Nova leaves out by default (NVRT_LEAVE_OUT's hashes): 02384a60fda6f2d0 (face relocation, which waits on
-/// other work groups) and 731a39171b568298 (heat haze); without them the GPU hung in 2cd36caebbbb63b7.
-const DEFAULT_SKIP: &str = "339ca8f420103222,02384a60fda6f2d0,731a39171b568298,61921113cf0c6b03";
+/// Left out unless NOVA_SKIP says otherwise: compute 339ca8f420103222 (its loop never ends, found by NOVA_DRED).
+const DEFAULT_SKIP: &str = "339ca8f420103222";
 
 /// Runs the ambient lighting stand-in / air-volume & ray-miss NaN-zero clamps when `NOVA_AMBIENT > 0`.
 fn maybe_run_ambient(l: &mut NovaList, role: crate::ambient::Role) {
@@ -2362,6 +2405,7 @@ fn maybe_run_ambient(l: &mut NovaList, role: crate::ambient::Role) {
         l.draw.set_root_consts[0].clear();
         l.draw.set_root_consts[1].clear();
         l.draw.set_heaps = [0, 0];
+        l.draw.set_host_view_heap = 0;
         l.draw.uav_clean = true;
     }
 }
@@ -2554,9 +2598,41 @@ fn told(l: &NovaList, count: u32, instances: u32) {
     );
 }
 
+#[inline]
+fn resolve_gpu_address(l: &mut NovaList, a: u64) -> Option<(u64, u64)> {
+    if a == 0 {
+        return None;
+    }
+    if let Some(cached) = l.draw.gpu_va_cache.get(a) {
+        return cached;
+    }
+    let resolved = crate::mem::gpu_address(a);
+    l.draw.gpu_va_cache.insert(a, resolved);
+    resolved
+}
+
 fn viewports(l: &mut NovaList, v: &[Viewport]) {
     l.draw.viewports = !v.is_empty();
     if v.len() <= 16 {
+        let mut bits = [[0u32; 6]; 16];
+        for (dst, src) in bits.iter_mut().zip(v.iter()) {
+            *dst = [
+                src.x.to_bits(),
+                src.y.to_bits(),
+                src.width.to_bits(),
+                src.height.to_bits(),
+                src.min_depth.to_bits(),
+                src.max_depth.to_bits(),
+            ];
+        }
+        let n = v.len() as u8;
+        if let Some((prev, prev_n)) = &l.draw.set_viewports
+            && *prev_n == n
+            && prev[..v.len()] == bits[..v.len()]
+        {
+            return;
+        }
+        l.draw.set_viewports = Some((bits, n));
         let mut host = [D3D12_VIEWPORT::default(); 16];
         for (dst, src) in host.iter_mut().zip(v.iter()) {
             *dst = D3D12_VIEWPORT {
@@ -2572,6 +2648,7 @@ fn viewports(l: &mut NovaList, v: &[Viewport]) {
         unsafe { l.list.RSSetViewports(&host[..v.len()]) };
         return;
     }
+    l.draw.set_viewports = None;
     let host: Vec<D3D12_VIEWPORT> = v
         .iter()
         .map(|v| D3D12_VIEWPORT {
@@ -2589,6 +2666,18 @@ fn viewports(l: &mut NovaList, v: &[Viewport]) {
 
 fn scissors(l: &mut NovaList, r: &[Rect]) {
     if r.len() <= 16 {
+        let mut rects = [[0i32; 4]; 16];
+        for (dst, src) in rects.iter_mut().zip(r.iter()) {
+            *dst = [src.left, src.top, src.right, src.bottom];
+        }
+        let n = r.len() as u8;
+        if let Some((prev, prev_n)) = &l.draw.set_scissors
+            && *prev_n == n
+            && prev[..r.len()] == rects[..r.len()]
+        {
+            return;
+        }
+        l.draw.set_scissors = Some((rects, n));
         let mut host = [windows::Win32::Foundation::RECT::default(); 16];
         for (dst, src) in host.iter_mut().zip(r.iter()) {
             *dst = windows::Win32::Foundation::RECT { left: src.left, top: src.top, right: src.right, bottom: src.bottom };
@@ -2597,6 +2686,7 @@ fn scissors(l: &mut NovaList, r: &[Rect]) {
         unsafe { l.list.RSSetScissorRects(&host[..r.len()]) };
         return;
     }
+    l.draw.set_scissors = None;
     let host: Vec<windows::Win32::Foundation::RECT> = r
         .iter()
         .map(|r| windows::Win32::Foundation::RECT { left: r.left, top: r.top, right: r.right, bottom: r.bottom })
@@ -2607,20 +2697,31 @@ fn scissors(l: &mut NovaList, r: &[Rect]) {
 
 fn index_buffer(l: &mut NovaList, v: Option<IndexView>) {
     let Some(v) = v else {
+        if l.draw.set_index == Some(None) {
+            return;
+        }
+        l.draw.set_index = Some(None);
         // SAFETY: an open list.
         unsafe { l.list.IASetIndexBuffer(None) };
         return;
     };
-    let Some((va, room)) = crate::mem::gpu_address(v.address)
+    let Some((va, room)) = resolve_gpu_address(l, v.address)
         .or_else(|| crate::placed::cpu_buffer_copy(v.address, v.size, 16).map(|(_, _, va)| (va, u64::from(v.size))))
     else {
         COUNTS[6].fetch_add(1, Relaxed);
         return;
     };
+    let size = (u64::from(v.size)).min(room) as u32;
+    let fmt = v.format as i32;
+    let key = (va, size, fmt);
+    if l.draw.set_index == Some(Some(key)) {
+        return;
+    }
+    l.draw.set_index = Some(Some(key));
     let view = D3D12_INDEX_BUFFER_VIEW {
         BufferLocation: va,
-        SizeInBytes: (u64::from(v.size)).min(room) as u32,
-        Format: DXGI_FORMAT(v.format as i32),
+        SizeInBytes: size,
+        Format: DXGI_FORMAT(fmt),
     };
     // SAFETY: an open list.
     unsafe { l.list.IASetIndexBuffer(Some(&raw const view)) };
@@ -2632,7 +2733,7 @@ fn vertex_buffers(l: &mut NovaList, start: u32, count: u32, views: Option<&[Vert
         let mut host = [D3D12_VERTEX_BUFFER_VIEW::default(); 32];
         if let Some(v) = views {
             for (dst, src) in host.iter_mut().zip(v.iter()) {
-                if let Some((va, room)) = crate::mem::gpu_address(src.address)
+                if let Some((va, room)) = resolve_gpu_address(l, src.address)
                     .or_else(|| crate::placed::cpu_buffer_copy(src.address, src.size, 16).map(|(_, _, va)| (va, u64::from(src.size))))
                 {
                     *dst = D3D12_VERTEX_BUFFER_VIEW {
@@ -2643,15 +2744,35 @@ fn vertex_buffers(l: &mut NovaList, start: u32, count: u32, views: Option<&[Vert
                 }
             }
         }
+        let s = start as usize;
+        if s + n <= 32 {
+            let mut same = true;
+            for i in 0..n {
+                let k = (host[i].BufferLocation, host[i].SizeInBytes, host[i].StrideInBytes);
+                if l.draw.set_vertex[s + i] != Some(k) {
+                    same = false;
+                    break;
+                }
+            }
+            if same {
+                return;
+            }
+            for i in 0..n {
+                l.draw.set_vertex[s + i] = Some((host[i].BufferLocation, host[i].SizeInBytes, host[i].StrideInBytes));
+            }
+        } else {
+            l.draw.set_vertex = [None; 32];
+        }
         // SAFETY: an open list.
         unsafe { l.list.IASetVertexBuffers(start, Some(&host[..n])) };
         return;
     }
+    l.draw.set_vertex = [None; 32];
     let host: Vec<D3D12_VERTEX_BUFFER_VIEW> = match views {
         Some(v) => v
             .iter()
             .map(|v| {
-                match crate::mem::gpu_address(v.address)
+                match resolve_gpu_address(l, v.address)
                     .or_else(|| crate::placed::cpu_buffer_copy(v.address, v.size, 16).map(|(_, _, va)| (va, u64::from(v.size))))
                 {
                     Some((va, room)) => D3D12_VERTEX_BUFFER_VIEW {
@@ -3013,10 +3134,14 @@ fn set_common(l: &mut NovaList, hp: &crate::pso::HostPipeline, compute: bool) ->
         if l.draw.set_heaps != l.draw.heaps {
             let mut heaps: [Option<ID3D12DescriptorHeap>; 2] = [None, None];
             let mut n = 0usize;
-            for &h in &l.draw.heaps {
+            let mut host_view_heap = 0usize;
+            for (idx, &h) in l.draw.heaps.iter().enumerate() {
                 if h != 0
                     && let Some(vis) = crate::descriptor::visible_of(h as This)
                 {
+                    if idx == 0 {
+                        host_view_heap = vis.as_raw() as usize;
+                    }
                     heaps[n] = Some(vis);
                     n += 1;
                 }
@@ -3025,6 +3150,7 @@ fn set_common(l: &mut NovaList, hp: &crate::pso::HostPipeline, compute: bool) ->
                 l.list.SetDescriptorHeaps(&heaps[..n]);
             }
             l.draw.set_heaps = l.draw.heaps;
+            l.draw.set_host_view_heap = host_view_heap;
             // Changing descriptor heaps invalidates root signature bindings; re-set the root and pipeline below.
             l.draw.set_pipeline = 0;
             l.draw.set_root_sig = [0, 0];
@@ -3104,7 +3230,9 @@ fn set_common(l: &mut NovaList, hp: &crate::pso::HostPipeline, compute: bool) ->
                     let mut placed_uses = std::mem::take(&mut l.placed_uses);
                     let mut refreshed_cbs = std::mem::take(&mut l.draw.refreshed_cbs);
                     let mut saw_uav = false;
+                    let mut saw_tex = false;
                     let res = crate::descriptor::relocate_table(heap, index, span, want_tex, &mut placed_uses, &mut refreshed_cbs, |tex, is_uav| {
+                        saw_tex = true;
                         if is_uav {
                             saw_uav = true;
                         }
@@ -3121,8 +3249,13 @@ fn set_common(l: &mut NovaList, hp: &crate::pso::HostPipeline, compute: bool) ->
                         // twins or ping-pong lighting/post-process targets) must re-run `transition_tex` on every
                         // bind so `twin::use_colour` and UAV barriers are never skipped.
                         if !saw_uav {
-                            l.draw.roots[r_idx].set_table_prepped(s, handle, span, want_tex);
-                            l.draw.roots[r_idx].push_recent_prepped(handle, span, want_tex);
+                            let flags = if want_tex {
+                                PREP_CHECKED_TEX | if saw_tex { PREP_HAS_TEX } else { 0 }
+                            } else {
+                                0
+                            };
+                            l.draw.roots[r_idx].set_table_prepped(s, handle, span, flags);
+                            l.draw.roots[r_idx].push_recent_prepped(handle, span, flags);
                         }
                     }
                 }
@@ -3142,21 +3275,23 @@ fn set_common(l: &mut NovaList, hp: &crate::pso::HostPipeline, compute: bool) ->
                 };
                 let (span, want_textures) = table.for_heap(kind);
                 let handle = l.draw.roots[r_idx].tables[s];
-                let (ph, pspan, ptex) = l.draw.roots[r_idx].table_prepped[s];
-                if (ph == handle && span <= pspan && (!want_textures || ptex))
-                    || l.draw.roots[r_idx].has_recent_prepped(handle, span, want_textures)
-                {
-                    let merged_tex = want_textures || (ph == handle && ptex);
-                    l.draw.roots[r_idx].set_table_prepped(s, handle, span.max(if ph == handle { pspan } else { 0 }), merged_tex);
+                let (ph, pspan, pflags) = l.draw.roots[r_idx].table_prepped[s];
+                if ph == handle && span <= pspan && (!want_textures || (pflags & PREP_CHECKED_TEX) != 0) {
+                    continue;
+                }
+                if let Some((rspan, rflags)) = l.draw.roots[r_idx].find_recent_prepped(handle, span, want_textures) {
+                    l.draw.roots[r_idx].set_table_prepped(s, handle, rspan, rflags);
                     continue;
                 }
                 let do_ensure = relocated[s].is_none();
                 let mut saw_uav = false;
+                let mut saw_tex = false;
                 if do_ensure || want_textures {
                     reloc_texs.clear();
                     let mut placed_uses = std::mem::take(&mut l.placed_uses);
                     let mut refreshed_cbs = std::mem::take(&mut l.draw.refreshed_cbs);
                     crate::descriptor::prepare_table(heap, index, span, do_ensure, want_textures, &mut reloc_texs, &mut placed_uses, &mut refreshed_cbs, |tex, is_uav| {
+                        saw_tex = true;
                         if is_uav {
                             saw_uav = true;
                         }
@@ -3166,11 +3301,15 @@ fn set_common(l: &mut NovaList, hp: &crate::pso::HostPipeline, compute: bool) ->
                     l.placed_uses = placed_uses;
                 }
                 if !saw_uav {
-                    let merged_tex = want_textures || (ph == handle && ptex);
-                    l.draw.roots[r_idx].set_table_prepped(s, handle, span, merged_tex);
-                    l.draw.roots[r_idx].push_recent_prepped(handle, span, merged_tex);
+                    let flags = if want_textures {
+                        PREP_CHECKED_TEX | if saw_tex { PREP_HAS_TEX } else { 0 }
+                    } else {
+                        0
+                    };
+                    l.draw.roots[r_idx].set_table_prepped(s, handle, span, flags);
+                    l.draw.roots[r_idx].push_recent_prepped(handle, span, flags);
                 } else {
-                    l.draw.roots[r_idx].table_prepped[s] = (0, 0, false);
+                    l.draw.roots[r_idx].table_prepped[s] = (0, 0, 0);
                 }
             }
             l.draw.reloc_texs = reloc_texs;
@@ -3183,30 +3322,42 @@ fn set_common(l: &mut NovaList, hp: &crate::pso::HostPipeline, compute: bool) ->
             // filled by memcpy.
             let t_bl = prof.then(std::time::Instant::now);
             let mut indexed_n = 0u64;
-            for v in &t.host.root_indexed_views {
-                let ts = usize::from(v.table_slot);
-                let loc = l.draw.roots[r_idx]
-                    .table_loc
-                    .get(ts)
-                    .copied()
-                    .flatten()
-                    .map(|(heap, index, _, _)| (heap, index))
-                    .or_else(|| {
-                        let &handle = l.draw.roots[r_idx].tables.get(ts)?;
-                        (handle != 0).then(|| nova_d3d12x::heap::locate(handle)).flatten()
-                    });
-                if let Some((heap, index)) = loc {
-                    let constant = l.draw.roots[r_idx]
-                        .constants
-                        .get(usize::from(v.constant_slot))
-                        .and_then(|c| c.get(v.constant_dword as usize))
+            if !t.host.root_indexed_views.is_empty() {
+                let mut placed_uses = std::mem::take(&mut l.placed_uses);
+                let mut refreshed_cbs = std::mem::take(&mut l.draw.refreshed_cbs);
+                for v in &t.host.root_indexed_views {
+                    let ts = usize::from(v.table_slot);
+                    let loc = l.draw.roots[r_idx]
+                        .table_loc
+                        .get(ts)
                         .copied()
-                        .unwrap_or(0);
-                    let byte = v.byte_offset.wrapping_add(constant.wrapping_shl(u32::from(v.shift)));
-                    let slot = index.wrapping_add(byte / 32);
-                    crate::descriptor::ensure_slot_and_collect_placed(heap, slot, &mut l.placed_uses);
-                    indexed_n += 1;
+                        .flatten()
+                        .map(|(heap, index, _, _)| (heap, index))
+                        .or_else(|| {
+                            let &handle = l.draw.roots[r_idx].tables.get(ts)?;
+                            (handle != 0).then(|| nova_d3d12x::heap::locate(handle)).flatten()
+                        });
+                    if let Some((heap, index)) = loc {
+                        let constant = l.draw.roots[r_idx]
+                            .constants
+                            .get(usize::from(v.constant_slot))
+                            .and_then(|c| c.get(v.constant_dword as usize))
+                            .copied()
+                            .unwrap_or(0);
+                        let byte = v.byte_offset.wrapping_add(constant.wrapping_shl(u32::from(v.shift)));
+                        let slot = index.wrapping_add(byte / 32);
+                        crate::descriptor::ensure_slot_and_collect_placed(
+                            heap,
+                            slot,
+                            &mut placed_uses,
+                            &mut refreshed_cbs,
+                            |tex, is_uav| transition_tex(l, tex, is_uav),
+                        );
+                        indexed_n += 1;
+                    }
                 }
+                l.draw.refreshed_cbs = refreshed_cbs;
+                l.placed_uses = placed_uses;
             }
             if indexed_n > 0 {
                 l.draw.indexed_views += indexed_n;
@@ -3349,11 +3500,11 @@ fn set_common(l: &mut NovaList, hp: &crate::pso::HostPipeline, compute: bool) ->
                             if matches!(kind, RootView::Unordered) { sink } else { zero }
                         } else {
                             let host_va = match l.draw.gpu_va_cache.get(a) {
-                                Some(cached) => cached,
+                                Some(cached) => cached.map(|(va, _)| va),
                                 None => {
-                                    let resolved = crate::mem::gpu_address(a).map(|(va, _)| va);
+                                    let resolved = crate::mem::gpu_address(a);
                                     l.draw.gpu_va_cache.insert(a, resolved);
-                                    resolved
+                                    resolved.map(|(va, _)| va)
                                 }
                             };
                             match host_va {

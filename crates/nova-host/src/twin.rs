@@ -16,7 +16,7 @@
 //! write. The depth plane is not copied into its twin (nothing but the pass writes that plane in the title,
 //! Nova run 29); the pass covers mip 0..n and every slice.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering::Relaxed};
 use std::sync::{Arc, Mutex, RwLock};
 
@@ -34,7 +34,7 @@ const SAME: u8 = 0;
 const DEPTH_NEWER: u8 = 1;
 const TWIN_NEWER: u8 = 2;
 
-struct Twin {
+pub(crate) struct Twin {
     depth: ID3D12Resource,
     /// The colour twin; of a depth-stencil texture, the twin of its stencil plane (R8 typeless).
     colour: ID3D12Resource,
@@ -69,8 +69,29 @@ struct Twins {
 }
 
 static TWINS: RwLock<Option<Twins>> = RwLock::new(None);
+/// Host depth-stencil textures created from console 16-bit depth-stencil formats (`118..=120`),
+/// whose depth-plane twins use `R16_TYPELESS` and publish via `PASS_PS_STEPS`.
+static DEPTH16: RwLock<Option<HashSet<usize>>> = RwLock::new(None);
 /// Any twin made: lookups are skipped until then.
 static ANY: AtomicBool = AtomicBool::new(false);
+
+/// Records that host depth-stencil texture `depth` originated from console 16-bit depth-stencil
+/// format `118..=120`.
+pub fn note_depth16(depth: &ID3D12Resource) {
+    DEPTH16
+        .write()
+        .unwrap_or_else(|e| e.into_inner())
+        .get_or_insert_with(HashSet::new)
+        .insert(depth.as_raw() as usize);
+}
+
+fn is_depth16(depth: &ID3D12Resource) -> bool {
+    DEPTH16
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+        .is_some_and(|set| set.contains(&(depth.as_raw() as usize)))
+}
 
 /// [twins made, copies depth -> twin, copies twin -> depth, views left null (not single-plane depth)].
 pub static COUNTS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
@@ -78,10 +99,6 @@ pub static COUNTS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 /// twin newer and unpublished].
 pub static PLANES: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 
-/// Per list being recorded (by the address of its NovaList): the depth-stencil twins written since its last
-/// `publish`.
-static WRITTEN: Mutex<Vec<(usize, Arc<Twin>)>> = Mutex::new(Vec::new());
-static ANY_WRITTEN: AtomicBool = AtomicBool::new(false);
 /// Live twin count and total committed VRAM bytes currently held in `TWINS`.
 static LIVE_COUNT: AtomicU64 = AtomicU64::new(0);
 static LIVE_BYTES: AtomicU64 = AtomicU64::new(0);
@@ -94,10 +111,6 @@ pub fn live_stats() -> (u64, u64) {
 fn stencil_twins_on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| !std::env::var("NOVA_DEPTH_STENCIL_TWINS").is_ok_and(|v| v == "0"))
-}
-
-fn list_key(l: &NovaList) -> usize {
-    std::ptr::from_ref(l) as usize
 }
 
 fn pick(t: &Twin, stencil: bool) -> ID3D12Resource {
@@ -133,8 +146,11 @@ fn alloc_bytes(device: &ID3D12Device, desc: &D3D12_RESOURCE_DESC) -> u64 {
 }
 
 /// The depth plane's twin of depth-stencil texture `d`, its copy buffer, its views, and total VRAM bytes.
-fn plane_for(device: &ID3D12Device, d: &D3D12_RESOURCE_DESC) -> Option<(Plane, u64)> {
-    let tex_desc = D3D12_RESOURCE_DESC { Format: DXGI_FORMAT_R32_TYPELESS, Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, Alignment: 0, ..*d };
+/// Console 16-bit depth-stencil formats (`118..=120`) use `R16_TYPELESS` (`R16_UINT` views for `PASS_PS_STEPS`),
+/// while 24/32-bit depth-stencil formats use `R32_TYPELESS` (`R32_FLOAT` views for `PASS_PS`).
+fn plane_for(device: &ID3D12Device, d: &D3D12_RESOURCE_DESC, depth16: bool) -> Option<(Plane, u64)> {
+    let plane_fmt = if depth16 { DXGI_FORMAT_R16_TYPELESS } else { DXGI_FORMAT_R32_TYPELESS };
+    let tex_desc = D3D12_RESOURCE_DESC { Format: plane_fmt, Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, Alignment: 0, ..*d };
     let texture = committed(device, &tex_desc)?;
     // The stencil plane's subresources follow the depth plane's.
     let planes = u32::from(d.MipLevels.max(1)) * u32::from(d.DepthOrArraySize.max(1));
@@ -171,7 +187,7 @@ fn plane_for(device: &ID3D12Device, d: &D3D12_RESOURCE_DESC) -> Option<(Plane, u
         let start = heap.GetCPUDescriptorHandleForHeapStart();
         for slot in 0..planes {
             let view = D3D12_SHADER_RESOURCE_VIEW_DESC {
-                Format: DXGI_FORMAT_R32_FLOAT,
+                Format: if depth16 { DXGI_FORMAT_R16_UINT } else { DXGI_FORMAT_R32_FLOAT },
                 ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2DARRAY,
                 Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
                 Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
@@ -215,7 +231,8 @@ pub fn colour_for(device: &ID3D12Device, depth: &ID3D12Resource, stencil: bool) 
         return None;
     };
     let (plane, plane_bytes) = if with_stencil {
-        let Some((p, pb)) = plane_for(device, &d) else {
+        let depth16 = is_depth16(depth);
+        let Some((p, pb)) = plane_for(device, &d, depth16) else {
             COUNTS[3].fetch_add(1, Relaxed);
             return None;
         };
@@ -254,11 +271,15 @@ pub fn colour_for(device: &ID3D12Device, depth: &ID3D12Resource, stencil: bool) 
 
 /// The title let host depth texture `depth` go: its twin goes too (dropped after in-flight GPU work completes).
 pub fn forget(depth: &ID3D12Resource) {
+    let key = depth.as_raw() as usize;
+    if let Some(set) = DEPTH16.write().unwrap_or_else(|e| e.into_inner()).as_mut() {
+        set.remove(&key);
+    }
     if !ANY.load(Relaxed) {
         return;
     }
     let removed = with(|all| {
-        let t = all.by_depth.remove(&(depth.as_raw() as usize))?;
+        let t = all.by_depth.remove(&key)?;
         all.by_colour.remove(&(t.colour.as_raw() as usize));
         crate::states::forget(&t.colour);
         if let Some(p) = &t.plane {
@@ -271,11 +292,6 @@ pub fn forget(depth: &ID3D12Resource) {
         Some(t)
     });
     if let Some(t) = removed {
-        if ANY_WRITTEN.load(Relaxed) {
-            let mut w = WRITTEN.lock().unwrap_or_else(|e| e.into_inner());
-            w.retain(|(_, x)| !Arc::ptr_eq(x, &t));
-            ANY_WRITTEN.store(!w.is_empty(), Relaxed);
-        }
         crate::present::after_gpu(Box::new(move || drop(t)));
     }
 }
@@ -337,12 +353,9 @@ pub fn use_colour(l: &mut NovaList, colour: &ID3D12Resource) {
     // Track ALL twins written by this list (both depth-stencil plane twins and single-plane R32/R16
     // depth/HiZ/shadow twins) so `publish(l)` copies `colour -> depth` on the writer's own command list
     // right after the dispatch, ensuring bindless readers and parallel-recorded lists never see stale depth.
-    let key = list_key(l);
-    let mut w = WRITTEN.lock().unwrap_or_else(|e| e.into_inner());
-    if !w.iter().any(|(k, x)| *k == key && Arc::ptr_eq(x, &t)) {
-        w.push((key, t));
+    if !l.written_twins.iter().any(|x| Arc::ptr_eq(x, &t)) {
+        l.written_twins.push(t);
     }
-    ANY_WRITTEN.store(true, Relaxed);
 }
 
 /// After a draw or dispatch in list `l`: all depth twins it wrote go into their depth textures (single-plane twins
@@ -350,26 +363,19 @@ pub fn use_colour(l: &mut NovaList, colour: &ID3D12Resource) {
 /// graphics pass was recorded: the list's pipeline, root signature, heaps, targets, viewports and scissors are then
 /// ours, and the caller sets the title's again.
 pub fn publish(l: &mut NovaList) -> bool {
-    if !ANY_WRITTEN.load(Relaxed) {
+    if l.written_twins.is_empty() {
         return false;
     }
-    let key = list_key(l);
-    let mine: Vec<Arc<Twin>> = {
-        let mut w = WRITTEN.lock().unwrap_or_else(|e| e.into_inner());
-        let (mine, rest): (Vec<_>, Vec<_>) = std::mem::take(&mut *w).into_iter().partition(|(k, _)| *k == key);
-        *w = rest;
-        ANY_WRITTEN.store(!w.is_empty(), Relaxed);
-        mine.into_iter().map(|(_, t)| t).collect()
-    };
+    let mut mine = std::mem::take(&mut l.written_twins);
     let mut passed = false;
-    for t in mine {
+    for t in &mine {
         if t.plane.is_some() {
             // Always publish any depth-stencil twin written by this list: another worker thread recording
             // a different list in parallel may have flipped `t.newer` to `DEPTH_NEWER`/`SAME`, and
             // skipping `copy_stencil` + `pass` here leaves the material-class depth-stencil texture stale
             // so tiled-lighting depth-equal draws fail and black out large screen regions.
-            copy_stencil(l, &t, false);
-            passed |= pass(l, &t);
+            copy_stencil(l, t, false);
+            passed |= pass(l, t);
         } else {
             // Single-plane depth twin (e.g. 1280x720 R32 depth/HiZ or 16-bit shadow map): copy back to
             // `t.depth` immediately on this list so bindless readers and parallel-recorded lists never
@@ -379,19 +385,15 @@ pub fn publish(l: &mut NovaList) -> bool {
         COUNTS[2].fetch_add(1, Relaxed);
         t.newer.store(SAME, Relaxed);
     }
+    mine.clear();
+    l.written_twins = mine;
     passed
 }
 
 /// The list `l` is gone or reset: its unpublished twins are forgotten (what they hold is published by the next
 /// writer, or stays in the twin).
-pub fn list_reset(l: &NovaList) {
-    if !ANY_WRITTEN.load(Relaxed) {
-        return;
-    }
-    let key = list_key(l);
-    let mut w = WRITTEN.lock().unwrap_or_else(|e| e.into_inner());
-    w.retain(|(k, _)| *k != key);
-    ANY_WRITTEN.store(!w.is_empty(), Relaxed);
+pub fn list_reset(l: &mut NovaList) {
+    l.written_twins.clear();
 }
 
 /// The stencil plane of `t.depth` into its twin (`into_twin`) or back, through the buffer: every mip and slice,
@@ -442,24 +444,32 @@ fn copy_stencil(l: &mut NovaList, t: &Twin, into_twin: bool) {
     restore_depth_state(l, &t.depth, &t.colour);
 }
 
-/// The pass's root signature and pipeline per depth-stencil format, made when first needed (`None`: refused).
-fn pass_pipeline(format: DXGI_FORMAT) -> Option<(ID3D12RootSignature, ID3D12PipelineState)> {
-    type Made = Vec<(i32, Option<(ID3D12RootSignature, ID3D12PipelineState)>)>;
+/// The pass's root signature and pipeline per kind of twin (`steps`: `R16_TYPELESS` vs `R32_TYPELESS`) and
+/// depth-stencil format, made when first needed (`None`: refused).
+fn pass_pipeline(steps: bool, format: DXGI_FORMAT) -> Option<(ID3D12RootSignature, ID3D12PipelineState)> {
+    type Made = Vec<(bool, i32, Option<(ID3D12RootSignature, ID3D12PipelineState)>)>;
     static MADE: Mutex<Made> = Mutex::new(Vec::new());
     let mut made = MADE.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some((_, p)) = made.iter().find(|(f, _)| *f == format.0) {
+    if let Some((_, _, p)) = made.iter().find(|(s, f, _)| *s == steps && *f == format.0) {
         return p.clone();
     }
-    let p = make_pass(format);
+    let p = make_pass(steps, format);
     if p.is_none() {
-        tracing::warn!(target: "nova", format = format.0, "nova twins: no pipeline to draw a depth plane from its twin");
+        tracing::warn!(target: "nova", steps, format = format.0, "nova twins: no pipeline to draw a depth plane from its twin");
     }
-    made.push((format.0, p.clone()));
+    made.push((steps, format.0, p.clone()));
     p
 }
 
 /// A full-screen triangle (Nova's PLANE_CORNERS).
 const PASS_VS: &str = "float4 corner(uint i : SV_VertexID) : SV_Position { return float4(float(i & 1) * 4.0 - 1.0, float(i >> 1) * 4.0 - 1.0, 0.0, 1.0); }";
+/// The twin's 16-bit step, scaled by `1/65535` (`asfloat(0x37800080)`) into depth (PLANE_STEPS).
+const PASS_PS_STEPS: &str = r#"
+#define RS "DescriptorTable(SRV(t0), visibility = SHADER_VISIBILITY_PIXEL)"
+Texture2DArray<uint> twin : register(t0);
+[RootSignature(RS)]
+float plane(float4 p : SV_Position) : SV_Depth { return float(twin.Load(int4(int2(p.xy), 0, 0))) * asfloat(0x37800080); }
+"#;
 /// The twin's float, as the depth (Nova's PLANE_FLOATS).
 const PASS_PS: &str = r#"
 #define RS "DescriptorTable(SRV(t0), visibility = SHADER_VISIBILITY_PIXEL)"
@@ -484,10 +494,10 @@ fn compile(source: &str, entry: windows::core::PCSTR, target: windows::core::PCS
     code
 }
 
-fn make_pass(format: DXGI_FORMAT) -> Option<(ID3D12RootSignature, ID3D12PipelineState)> {
+fn make_pass(steps: bool, format: DXGI_FORMAT) -> Option<(ID3D12RootSignature, ID3D12PipelineState)> {
     let g = crate::present::gpu()?;
     let vs = compile(PASS_VS, windows::core::s!("corner"), windows::core::s!("vs_5_1"))?;
-    let ps = compile(PASS_PS, windows::core::s!("plane"), windows::core::s!("ps_5_1"))?;
+    let ps = compile(if steps { PASS_PS_STEPS } else { PASS_PS }, windows::core::s!("plane"), windows::core::s!("ps_5_1"))?;
     // SAFETY: plain creation from our own blobs; the description outlives the call.
     unsafe {
         let bytes = |b: &ID3DBlob| std::slice::from_raw_parts(b.GetBufferPointer().cast::<u8>(), b.GetBufferSize());
@@ -520,10 +530,11 @@ fn pass(l: &mut NovaList, t: &Twin) -> bool {
     let Some(g) = crate::present::gpu() else {
         return false;
     };
-    // SAFETY: a live texture.
-    let d = unsafe { t.depth.GetDesc() };
+    // SAFETY: live textures.
+    let (d, twin_desc) = unsafe { (t.depth.GetDesc(), p.texture.GetDesc()) };
+    let steps = twin_desc.Format == DXGI_FORMAT_R16_TYPELESS;
     let format = if d.Format == DXGI_FORMAT_R32G8X24_TYPELESS { DXGI_FORMAT_D32_FLOAT_S8X24_UINT } else { DXGI_FORMAT_D24_UNORM_S8_UINT };
-    let Some((root, pso)) = pass_pipeline(format) else {
+    let Some((root, pso)) = pass_pipeline(steps, format) else {
         PLANES[2].fetch_add(1, Relaxed);
         return false;
     };
